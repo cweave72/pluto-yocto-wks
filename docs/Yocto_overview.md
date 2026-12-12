@@ -96,6 +96,7 @@ This document has three functions:
   - [15.7 Find the value of a variable](#157-find-the-value-of-a-variable)
   - [15.8 Examine the root file system](#158-examine-the-root-file-system)
   - [15.9 Find where a name comes from](#159-find-where-a-name-comes-from)
+  - [15.10 Add an application from an external repository](#1510-add-an-application-from-an-external-repository)
 - [16. Metadata syntax reference](#16-metadata-syntax-reference)
   - [16.1 Assignment operators](#161-assignment-operators)
   - [16.2 Overrides](#162-overrides)
@@ -658,13 +659,17 @@ meta-pluto-platform/
   recipes-bsp/
     pluto-bitstream/              default bitstream for the FIT image and /lib/firmware
     pluto-jtag-bootstrap/         fetches the ADI JTAG bootstrap files
+    pluto-fit/                    makes pluto.itb, pluto.frm, pluto.dfu
+  recipes-apps/
+    fpga-reg/                     fpga_reg tool from common-linux (section 15.10)
+  recipes-config/
+    base-files/                   /etc/profile.d/aliases.sh: shell aliases
   recipes-connectivity/
     pluto-usb-gadget/             USB network gadget, udhcpd configuration
-    pluto-fit/                    makes pluto.itb, pluto.frm, pluto.dfu
   recipes-core/
     packagegroups/                packagegroup-pluto-platform: base packages of all images
     init-ifupdown/                /etc/network/interfaces (usb0 = 192.168.2.1)
-    busybox/                      pluto.cfg: extra applets (base64 for the kitty ssh kitten)
+    busybox/                      pluto.cfg: extra applets (base64 for the kitty ssh kitten, devmem)
     pluto-personality/            target tool, boot script, runtime package
 ```
 
@@ -1749,13 +1754,16 @@ in RAM. SSH then reports a changed host key. Add this entry to
 `~/.ssh/config` on the host:
 
 ```
-Host pluto
+Host pluto 192.168.2.1
     HostName 192.168.2.1
     User root
     StrictHostKeyChecking no
     UserKnownHostsFile /dev/null
     LogLevel ERROR
 ```
+
+The two patterns apply the entry to `ssh pluto` and to `ssh root@192.168.2.1`.
+To remove an old key entry, run `ssh-keygen -R 192.168.2.1`.
 
 Then run `ssh pluto` and `scp <file> pluto:/tmp/`. Use this entry only for a
 development board. Keep the host keys in the persistent partition to remove
@@ -1926,6 +1934,119 @@ Add the recipe to `RM_WORK_EXCLUDE` to keep it.
 `oe-pkgdata-util` reads package data from completed builds. It finds no
 package that BitBake did not build.
 
+### 15.10 Add an application from an external repository
+
+Example: the `fpga-reg` recipe builds the `fpga_reg` tool from the
+[common-linux](https://github.com/cweave72/common-linux) repository.
+
+File: `meta-pluto-platform/recipes-apps/fpga-reg/fpga-reg_git.bb`
+
+```
+SUMMARY = "FPGA register read and write tool"
+DESCRIPTION = "fpga_reg command line tool from the common-linux repository. \
+It reads and writes 32-bit registers through /dev/mem (similar to devmem)."
+HOMEPAGE = "https://github.com/cweave72/common-linux"
+
+LICENSE = "MIT"
+LIC_FILES_CHKSUM = "file://LICENSE;md5=c68ac057b89976a329b99acf3c4eb9d6"
+
+SRC_URI = "git://github.com/cweave72/common-linux.git;protocol=https;branch=main"
+SRCREV = "3268e68e48561091609e784a705217aae38731b4"
+PV = "0.1+git"
+
+inherit cmake
+
+EXTRA_OECMAKE = "-DFPGA_REG_BUILD_TOOL=ON"
+```
+
+| Item               | Function                                                                                         |
+| ------------------ | ------------------------------------------------------------------------------------------------ |
+| File name          | `<name>_<version>.bb`. The name cannot contain `_`. `_git` sets the version from the git commit. |
+| `LIC_FILES_CHKSUM` | MD5 of the license file in the source. A change in the file stops the build.                     |
+| `SRC_URI`          | Fetch location. GitHub needs `protocol=https`. `branch` must contain `SRCREV`.                   |
+| `SRCREV`           | Full hash of the commit to build. A push to the repository has no effect until `SRCREV` changes. |
+| `PV`               | Version prefix. BitBake adds the commit: `0.1+git0+3268e68e48`.                                  |
+| `inherit cmake`    | Adds the configure, compile, and install tasks with the cross toolchain file.                    |
+| `EXTRA_OECMAKE`    | Extra `cmake` arguments.                                                                         |
+| No `S` setting     | The git fetcher unpacks into `${UNPACKDIR}/${BP}`. `S` has the same default value.               |
+
+#### Requirements for the external repository
+
+| Requirement                | Reason                                                                                   |
+| -------------------------- | ---------------------------------------------------------------------------------------- |
+| License file               | `LIC_FILES_CHKSUM` needs a file in the source.                                           |
+| `install()` rule           | `do_install` runs `cmake --install` into `${D}`. Without the rule, the package is empty. |
+| No fixed compiler or paths | The `cmake` class sets the compiler, sysroot, and install directories.                   |
+| Commit on the remote       | BitBake fetches `SRCREV` from the remote, not from the local clone.                      |
+
+#### Procedure
+
+1. Push the source commit to the remote repository.
+2. Make the directory `meta-pluto-platform/recipes-<category>/<name>/`.
+3. Write `<name>_git.bb`.
+4. Get the license checksum: `md5sum LICENSE`.
+5. Get the full commit hash: `git rev-parse HEAD`.
+6. Run `bitbake <name>`.
+7. Check the package contents: `oe-pkgdata-util list-pkg-files <name>`.
+8. Add the package to the image (section 15.5).
+9. Run `bitbake core-image-minimal pluto-fit`.
+10. Check the image manifest: `grep <name> build/deploy/images/pluto/*.manifest`.
+
+#### Task sequence
+
+| Task                         | Function                                                                    |
+| ---------------------------- | --------------------------------------------------------------------------- |
+| `do_fetch`                   | Clones the repository into `DL_DIR`.                                        |
+| `do_unpack`                  | Checks out `SRCREV` into `S`.                                               |
+| `do_prepare_recipe_sysroot`  | Copies the cross compiler and the target libraries into the work directory. |
+| `do_generate_toolchain_file` | Writes `toolchain.cmake` (compiler, sysroot, flags).                        |
+| `do_configure`               | Runs `cmake` with `toolchain.cmake` and the GNUInstallDirs settings.        |
+| `do_compile`                 | Runs `cmake --build` in `B`.                                                |
+| `do_install`                 | Runs `cmake --install` into `D`.                                            |
+| `do_package`                 | Splits `D` into packages. Strips binaries. Finds library dependencies.      |
+| `do_package_qa`              | Checks the packages (architecture, empty packages, missing files).          |
+| `do_package_write_ipk`       | Writes the `.ipk` files to `build/deploy/ipk/`.                             |
+
+#### Examine the build
+
+| Item                                     | Command or location                                                                 |
+| ---------------------------------------- | ----------------------------------------------------------------------------------- |
+| Work, source, build, install directories | `bitbake-getvar -r <name> --value WORKDIR` (also `S`, `B`, `D`)                     |
+| Task logs                                | `${WORKDIR}/temp/log.do_<task>`                                                     |
+| Commands of a task                       | `${WORKDIR}/temp/run.do_<task>`, for example the `cmake` line in `run.do_configure` |
+| Packages of the recipe                   | `oe-pkgdata-util list-pkgs -p <name>`                                               |
+| Files in a package                       | `oe-pkgdata-util list-pkg-files <name>`                                             |
+| Package file                             | `build/deploy/ipk/<arch>/<name>_<version>_<arch>.ipk`                               |
+| Contents of the `.ipk`                   | `ar x <file>.ipk`, then `tar xf data.tar.*` and `file usr/bin/<binary>`             |
+| Package metadata                         | `tar xOf control.tar.* ./control`                                                   |
+
+`rm_work` removes all of the work directory except `temp/`. Add
+`RM_WORK_EXCLUDE += "<name>"` to `local.conf` to keep it.
+
+#### Use new source code
+
+1. Push the new commit to the remote repository.
+2. Change `SRCREV` in the recipe to the new commit hash.
+3. Run `bitbake <name>`.
+
+#### Develop without a push for each change
+
+`devtool modify` replaces `SRC_URI` with a local clone. Use it for
+changes that need many builds.
+
+1. Run `devtool modify <name>`. Devtool clones the repository into `build/workspace/sources/<name>/`.
+2. Edit the source in that clone.
+3. Run `devtool build <name>`.
+4. Copy the result to the running Pluto: `devtool deploy-target <name> root@192.168.2.1`.
+5. Repeat steps 2 to 4.
+6. Commit in the clone. Push to the remote repository.
+7. Run `devtool finish <name> ../meta-pluto-platform`.
+
+If the remote branch contains the commit, `devtool finish` changes
+`SRCREV` in the recipe. Else, it writes patch files into the layer.
+`devtool deploy-target` writes into the RAM root file system. A reboot
+removes the files.
+
 ## 16. Metadata syntax reference
 
 ### 16.1 Assignment operators
@@ -2081,15 +2202,17 @@ dependencies, for example `core-image-minimal`.
 
 ### 17.4 Devtool and package data
 
-| Command                                | Use                                         |
-| -------------------------------------- | ------------------------------------------- |
-| `devtool modify <recipe>`              | Get the source of a recipe for editing.     |
-| `devtool add <name> <url>`             | Make a new recipe from a source URL.        |
-| `devtool build <recipe>`               | Build a recipe from the devtool workspace.  |
-| `devtool finish <recipe> <layer>`      | Write patches and the recipe into a layer.  |
-| `devtool reset <recipe>`               | Remove a recipe from the devtool workspace. |
-| `oe-pkgdata-util find-path <file>`     | Find the package that installs a file.      |
-| `oe-pkgdata-util list-pkg-files <pkg>` | Show the files in a package.                |
+| Command                                       | Use                                         |
+| --------------------------------------------- | ------------------------------------------- |
+| `devtool modify <recipe>`                     | Get the source of a recipe for editing.     |
+| `devtool add <name> <url>`                    | Make a new recipe from a source URL.        |
+| `devtool build <recipe>`                      | Build a recipe from the devtool workspace.  |
+| `devtool finish <recipe> <layer>`             | Write patches and the recipe into a layer.  |
+| `devtool reset <recipe>`                      | Remove a recipe from the devtool workspace. |
+| `devtool deploy-target <recipe> <ssh-target>` | Copy the build output to a running target.  |
+| `oe-pkgdata-util list-pkgs -p <recipe>`       | Show the packages of a recipe.              |
+| `oe-pkgdata-util find-path <file>`            | Find the package that installs a file.      |
+| `oe-pkgdata-util list-pkg-files <pkg>`        | Show the files in a package.                |
 
 ### 17.5 JTAG
 
