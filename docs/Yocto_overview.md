@@ -97,6 +97,7 @@ This document has three functions:
   - [15.8 Examine the root file system](#158-examine-the-root-file-system)
   - [15.9 Find where a name comes from](#159-find-where-a-name-comes-from)
   - [15.10 Add an application from an external repository](#1510-add-an-application-from-an-external-repository)
+  - [15.11 Start a program on CPU1 and load a bitstream from Linux](#1511-start-a-program-on-cpu1-and-load-a-bitstream-from-linux)
 - [16. Metadata syntax reference](#16-metadata-syntax-reference)
   - [16.1 Assignment operators](#161-assignment-operators)
   - [16.2 Overrides](#162-overrides)
@@ -107,6 +108,7 @@ This document has three functions:
   - [17.3 Layers and recipes](#173-layers-and-recipes)
   - [17.4 Devtool and package data](#174-devtool-and-package-data)
   - [17.5 JTAG](#175-jtag)
+  - [17.6 Remoteproc and FPGA manager](#176-remoteproc-and-fpga-manager)
 - [18. External references](#18-external-references)
 
 ## 1. Scope and goals
@@ -650,14 +652,18 @@ meta-pluto-platform/
   recipes-kernel/
     linux/
       linux-pluto_6.12.bb
-      files/amp.cfg
+      files/amp.cfg               CONFIG_REMOTEPROC=y
       files/fpga-overlay.cfg
       files/persist.cfg
-      files/zynq-pluto-sdr-amp.dts
+      files/zynq-pluto-sdr-revb-amp.dts   Rev.B + CPU1 memory + remoteproc node
     zynq-remoteproc/
       zynq-remoteproc.bb          inherit module
+      README.md                   origin, port changes, binding
+      files/zynq_remoteproc.c
+      files/Makefile
   recipes-bsp/
-    pluto-bitstream/              default bitstream for the FIT image and /lib/firmware
+    cpu1-hello/                   bare-metal CPU1 test program (/lib/firmware/cpu1-hello.elf)
+    pluto-bitstream/              default bitstream for the FIT image and /lib/firmware (bit2bin.py)
     pluto-jtag-bootstrap/         fetches the ADI JTAG bootstrap files
     pluto-fit/                    makes pluto.itb, pluto.frm, pluto.dfu
   recipes-apps/
@@ -766,12 +772,12 @@ Busybox init start sequence:
 
 File: `meta-pluto-platform/recipes-kernel/linux/linux-pluto_6.12.bb`
 
-| Item               | Value                                           |
-| ------------------ | ----------------------------------------------- |
-| Repository         | `https://github.com/analogdevicesinc/linux.git` |
-| Branch             | `xlnx/release/v6.12.y-2026r1`                   |
-| Base configuration | `KBUILD_DEFCONFIG = "zynq_pluto_defconfig"`     |
-| Fragments          | `amp.cfg`, `fpga-overlay.cfg`, `persist.cfg`    |
+| Item               | Value                                                      |
+| ------------------ | ---------------------------------------------------------- |
+| Repository         | `https://github.com/analogdevicesinc/linux.git`            |
+| Branch             | `xlnx/release/v6.12.y-2026r1`                              |
+| Base configuration | `KBUILD_DEFCONFIG = "zynq_pluto_defconfig"`                |
+| Fragments          | `amp.cfg` (now), `fpga-overlay.cfg`, `persist.cfg` (later) |
 
 The ADI kernel supplies these items:
 
@@ -821,7 +827,12 @@ To move to a newer kernel commit:
 3. Set `LINUX_VERSION` to `VERSION.PATCHLEVEL.SUBLEVEL` from the `Makefile` at the commit.
 4. Run `bitbake linux-pluto`.
 
-The fragments `amp.cfg`, `fpga-overlay.cfg`, and `persist.cfg` come in phases P2 and P3.
+The recipe also installs the project device tree `zynq-pluto-sdr-revb-amp.dts`.
+A `do_configure:prepend` function copies it into `arch/arm/boot/dts/xilinx/`.
+`KERNEL_DEVICETREE` in `conf/machine/pluto.conf` adds `xilinx/zynq-pluto-sdr-revb-amp.dtb`.
+
+The `amp.cfg` fragment sets `CONFIG_REMOTEPROC=y`. The fragments
+`fpga-overlay.cfg` and `persist.cfg` come in phase P2.
 
 ### 6.6 Kernel configuration procedure
 
@@ -837,30 +848,39 @@ configuration does not contain. A missing dependency usually causes this.
 
 ### 6.7 Out-of-tree module: `zynq-remoteproc`
 
-File: `meta-pluto-platform/recipes-kernel/zynq-remoteproc/zynq-remoteproc.bb` (phase P3, not in the layer yet)
+File: `meta-pluto-platform/recipes-kernel/zynq-remoteproc/zynq-remoteproc.bb`
 
 ```
 SUMMARY = "Zynq-7000 remoteproc driver for CPU1"
 LICENSE = "GPL-2.0-only"
-LIC_FILES_CHKSUM = "file://COPYING;md5=<md5>"
+LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/GPL-2.0-only;md5=801f80980d171dd6425610833a22dbe6"
 
 inherit module
 
-SRC_URI = "file://Makefile file://zynq_remoteproc.c file://COPYING"
+SRC_URI = " \
+    file://Makefile \
+    file://zynq_remoteproc.c \
+    "
 S = "${UNPACKDIR}"
 
 RPROVIDES:${PN} += "kernel-module-zynq-remoteproc"
 KERNEL_MODULE_AUTOLOAD += "zynq_remoteproc"
+COMPATIBLE_MACHINE = "^pluto$"
 ```
 
 | Line                     | Function                                                                 |
 | ------------------------ | ------------------------------------------------------------------------ |
 | `inherit module`         | Builds the module against the `virtual/kernel` source and configuration. |
+| `LIC_FILES_CHKSUM`       | Uses the common GPL-2.0 license text. The layer has no `COPYING` file.   |
 | `S = "${UNPACKDIR}"`     | Uses the local files as the source directory.                            |
 | `KERNEL_MODULE_AUTOLOAD` | Writes a `/etc/modules-load.d/` entry. The module loads at boot.         |
 
-The `Makefile` must have a `modules_install` target. Copy the pattern from
-`openembedded-core/meta-skeleton/recipes-kernel/hello-mod/`.
+The `Makefile` must have a `modules_install` target. The pattern comes from
+`openembedded-core/meta-skeleton/recipes-kernel/hello-mod/`. The `Makefile`
+also adds `-I$(srctree)/drivers/remoteproc` for `remoteproc_internal.h`.
+
+`recipes-kernel/zynq-remoteproc/README.md` gives the driver origin, the port
+changes, the device tree binding, and the start and stop sequence.
 
 ### 6.8 Base packages of all images
 
@@ -1096,23 +1116,24 @@ and the ADI HDL and Vivado output.
 
 ### 8.1 Remoteproc driver
 
-| Item              | Value                                                |
-| ----------------- | ---------------------------------------------------- |
-| Source repository | `https://github.com/Xilinx/linux-xlnx.git`           |
-| Source branch     | `xlnx_rebase_v5.15_LTS`                              |
-| Source file       | `drivers/remoteproc/zynq_remoteproc.c`               |
-| Build             | `zynq-remoteproc.bb`, `inherit module` (section 6.7) |
+| Item              | Value                                                                        |
+| ----------------- | ---------------------------------------------------------------------------- |
+| Source repository | `https://github.com/Xilinx/linux-xlnx.git`                                   |
+| Source branch     | `xlnx_rebase_v6.1_LTS` (commit `79905dcde453`)                               |
+| Source file       | `drivers/remoteproc/zynq_remoteproc.c`                                       |
+| Build             | `zynq-remoteproc.bb`, `inherit module` (section 6.7)                         |
+| Details           | `meta-pluto-platform/recipes-kernel/zynq-remoteproc/README.md`               |
+| Status            | Start, stop, and restart of an ELF program on CPU1 operate. No IPI, no RPMsg |
 
-Port items for kernel 6.12:
+Main port items for kernel 6.12 (the README has the full list):
 
-| Old API               | Action                                                     |
-| --------------------- | ---------------------------------------------------------- |
-| `cpu_down(1)`         | Replace with `remove_cpu(1)`.                              |
-| `zynq_cpun_start()`   | No change. The ADI kernel exports this symbol.             |
-| `set_ipi_handler()`   | Not in 6.12. Replace the IPI mechanism (see 8.2).          |
-| `gic_raise_softirq()` | Not exported in 6.12. Replace the IPI mechanism (see 8.2). |
-| `da_to_va` callback   | Update to the 6.12 signature (`is_iomem` argument).        |
-| Carveout handling     | Update to the 6.12 `rproc_mem_entry` API.                  |
+| Old code                                   | Action                                                                   |
+| ------------------------------------------ | ------------------------------------------------------------------------ |
+| `remove_cpu(1)`, `add_cpu(1)`              | No change. The kernel exports them.                                      |
+| `zynq_cpun_start()`                        | No change. The ADI kernel exports this symbol.                           |
+| `gic_send_sgi()`, SGI mapping              | Removed. Not available to modules in 6.12. The IPI comes later (8.2).    |
+| Carve-outs in `parse_fw`                   | Moved to `prepare` with `alloc` and `release` callbacks. `is_iomem` set. |
+| `rproc_alloc()`, `rproc_add()`, `remove()` | Replaced with `devm_rproc_alloc()` and `devm_rproc_add()`.               |
 
 ### 8.2 Inter-processor interrupt
 
@@ -1146,8 +1167,11 @@ CONFIG_MTD=y
 CONFIG_JFFS2_FS=y
 ```
 
-`zynq_pluto_defconfig` already sets these options. `persist.cfg` keeps the
-requirement explicit if the base configuration changes.
+`zynq_pluto_defconfig` does not set `CONFIG_REMOTEPROC`, `CONFIG_RPMSG_VIRTIO`,
+`CONFIG_OF_OVERLAY`, or `CONFIG_FPGA_BRIDGE` (examined in `/proc/config.gz` on the target). The
+`amp.cfg` fragment in the layer sets `CONFIG_REMOTEPROC=y` now. Add the other
+options when RPMsg and overlays come. `persist.cfg` keeps the requirement
+explicit if the base configuration changes.
 
 ### 8.4 Device tree additions
 
@@ -1162,12 +1186,25 @@ requirement explicit if the base configuration changes.
 During P1, use the stock ADI device tree without these changes. Apply the
 changes in P2.
 
+Current state: `recipes-kernel/linux/files/zynq-pluto-sdr-revb-amp.dts`
+includes `zynq-pluto-sdr-revb.dts` and adds two items:
+
+| Item                            | Value                                                   |
+| ------------------------------- | ------------------------------------------------------- |
+| `reserved-memory/cpu1@1f000000` | `0x1f000000`, 16 MB, `no-map`. CPU1 program memory.     |
+| `remoteproc-cpu1`               | `compatible = "xlnx,zynq_remoteproc"`, `memory-region`. |
+
+Linux uses `0x00000000`–`0x1effffff` (496 MB). The last 4 KB page of the area
+(`0x1ffff000`) is the `cpu1-hello` status block. Split the area into program,
+vring, and buffer areas when RPMsg comes. The FIT image does not contain this
+device tree yet. Use it with the JTAG boot (section 15.11).
+
 To add a device tree to the kernel recipe:
 
-1. Put `zynq-pluto-sdr-amp.dts` in `recipes-kernel/linux/files/`.
-2. Add `file://zynq-pluto-sdr-amp.dts` to `SRC_URI`.
+1. Put `zynq-pluto-sdr-revb-amp.dts` in `recipes-kernel/linux/files/`.
+2. Add `file://zynq-pluto-sdr-revb-amp.dts` to `SRC_URI`.
 3. Copy the file to `arch/arm/boot/dts/xilinx/` in a `do_configure:prepend` function.
-4. Add `xilinx/zynq-pluto-sdr-amp.dtb` to `KERNEL_DEVICETREE`.
+4. Add `xilinx/zynq-pluto-sdr-revb-amp.dtb` to `KERNEL_DEVICETREE`.
 
 ### 8.5 Zephyr requirements
 
@@ -1622,20 +1659,22 @@ the project HDL default bitstream in P2.
 
 ## 13. Risks
 
-| Risk                                                                | Mitigation                                                                                      |
-| ------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| GCC 15 on Wrynose causes warnings or errors in ADI 6.12 drivers.    | Add kernel patches in `meta-pluto-platform`. Disable `-Werror` for specific drivers.            |
-| The IPI port fails or has bugs.                                     | Use option A (HDL mailbox).                                                                     |
-| Zephyr changes GIC, L2, or SCU state and stops Linux.               | Apply the rules in 8.5. Test with JTAG attached.                                                |
-| The FIT image exceeds 14 MB and overwrites `qspi-persist`.          | `pluto-fit` stops the build at 14 MB. Limit `firmware.dfu` to 14 MB in the u-boot environment.  |
-| A DFU firmware write erases `qspi-persist`.                         | Do the hardware checks in section 9.8.2 before use.                                             |
-| A project HDL design uses different PS7 settings.                   | The platform contract fixes the PS7 settings (section 9.9).                                     |
-| A personality obeys a different contract version.                   | `opkg` dependencies and the load sequence refuse it.                                            |
-| An incorrect HS3 adapter cable damages the board.                   | Check pinout and VREF before power-up.                                                          |
-| Linux and Zephyr both access `spi0` or the AD9363 control pins.     | Apply the ownership rules in section 10.                                                        |
-| Zephyr accesses the PS GPIO controller and changes Linux pins.      | Zephyr uses project PL peripherals only (section 10.5). Do not enable `xlnx,ps-gpio` in Zephyr. |
-| The bitstream, Linux overlay, and Zephyr device tree do not agree.  | Review the three items for each personality (section 8.5).                                      |
-| A QSPI write replaces the ADI firmware and its mass-storage update. | Keep the stock u-boot. Use u-boot DFU mode for recovery.                                        |
+| Risk                                                                                                      | Mitigation                                                                                      |
+| --------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| GCC 15 on Wrynose causes warnings or errors in ADI 6.12 drivers.                                          | Add kernel patches in `meta-pluto-platform`. Disable `-Werror` for specific drivers.            |
+| The IPI port fails or has bugs.                                                                           | Use option A (HDL mailbox).                                                                     |
+| Zephyr changes GIC, L2, or SCU state and stops Linux.                                                     | Apply the rules in 8.5. Test with JTAG attached.                                                |
+| The FIT image exceeds 14 MB and overwrites `qspi-persist`.                                                | `pluto-fit` stops the build at 14 MB. Limit `firmware.dfu` to 14 MB in the u-boot environment.  |
+| A DFU firmware write erases `qspi-persist`.                                                               | Do the hardware checks in section 9.8.2 before use.                                             |
+| A project HDL design uses different PS7 settings.                                                         | The platform contract fixes the PS7 settings (section 9.9).                                     |
+| A personality obeys a different contract version.                                                         | `opkg` dependencies and the load sequence refuse it.                                            |
+| An incorrect HS3 adapter cable damages the board.                                                         | Check pinout and VREF before power-up.                                                          |
+| Linux and Zephyr both access `spi0` or the AD9363 control pins.                                           | Apply the ownership rules in section 10.                                                        |
+| Zephyr accesses the PS GPIO controller and changes Linux pins.                                            | Zephyr uses project PL peripherals only (section 10.5). Do not enable `xlnx,ps-gpio` in Zephyr. |
+| The bitstream, Linux overlay, and Zephyr device tree do not agree.                                        | Review the three items for each personality (section 8.5).                                      |
+| A QSPI write replaces the ADI firmware and its mass-storage update.                                       | Keep the stock u-boot. Use u-boot DFU mode for recovery.                                        |
+| The FIT image is 8,622,286 bytes (limit 14,680,064 bytes). The rootfs has no zImage and no X11 libraries. | Check the size after package additions. Remove packages or compress the bitstream data.         |
+| CPU1 is not guaranteed on the `XC7Z010-1CLG225C4334` part.                                                | Test CPU1 on each board. Keep a single-core Linux boot.                                         |
 
 ## 14. Target procedures
 
@@ -2047,6 +2086,80 @@ If the remote branch contains the commit, `devtool finish` changes
 `devtool deploy-target` writes into the RAM root file system. A reboot
 removes the files.
 
+### 15.11 Start a program on CPU1 and load a bitstream from Linux
+
+These items do the work:
+
+| Item                                  | Recipe                                        | Target file                                         |
+| ------------------------------------- | --------------------------------------------- | --------------------------------------------------- |
+| Remoteproc core (`CONFIG_REMOTEPROC`) | `linux-pluto` (`amp.cfg`)                     | in the kernel                                       |
+| AMP device tree                       | `linux-pluto` (`zynq-pluto-sdr-revb-amp.dts`) | `deploy/images/pluto/zynq-pluto-sdr-revb-amp.dtb`   |
+| Remoteproc module                     | `zynq-remoteproc`                             | `/lib/modules/<version>/updates/zynq_remoteproc.ko` |
+| CPU1 test program                     | `cpu1-hello`                                  | `/lib/firmware/cpu1-hello.elf`                      |
+| Default bitstream for Linux           | `pluto-bitstream`                             | `/lib/firmware/pluto-default.bit.bin`               |
+| Register tool                         | `fpga-reg`                                    | `/usr/bin/fpga_reg`                                 |
+
+`packagegroup-pluto-platform` adds the packages to all images.
+
+#### Boot with the AMP device tree
+
+1. Run `bitbake core-image-minimal`.
+2. Run `scripts/jtag/pluto-jtag-boot.sh --dtb=build/deploy/images/pluto/zynq-pluto-sdr-revb-amp.dtb`.
+3. On the target, run `dmesg | grep remoteproc`. Make sure that the output contains `remoteproc-cpu1 is available`.
+
+#### Start and stop the CPU1 program
+
+```
+R=/sys/class/remoteproc/remoteproc0
+echo cpu1-hello.elf > $R/firmware
+echo start > $R/state
+fpga_reg -n 4 0x1ffff000
+fpga_reg 0x1ffff008 0x12345678
+fpga_reg 0x1ffff00c
+echo stop > $R/state
+```
+
+| Step                       | Result                                                                           |
+| -------------------------- | -------------------------------------------------------------------------------- |
+| `echo start`               | `state` is `running`. `nproc` is 1. Linux gave CPU1 to the program.              |
+| `fpga_reg -n 4 0x1ffff000` | Word 0 is `0x43505531` ("CPU1"). Word 1 (counter) increases 8 times each second. |
+| `fpga_reg 0x1ffff008 ...`  | After 1 s, word 3 (`0x1ffff00c`) is the inverse: `0xedcba987`.                   |
+| `echo stop`                | `state` is `offline`. `nproc` is 2. The counter stops.                           |
+
+`cpu1-hello` runs with the caches off. It does not use a UART or interrupts.
+Linux reads the status block through `/dev/mem`.
+
+To change the program without an image build:
+
+1. In `meta-pluto-platform/recipes-bsp/cpu1-hello/files/`, run `make` (host `arm-none-eabi-gcc`).
+2. Copy the ELF to the target: `scp cpu1-hello.elf root@192.168.2.1:/lib/firmware/`.
+3. Stop and start the program on the target.
+
+#### Load a bitstream
+
+```
+F=/sys/class/fpga_manager/fpga0
+echo pluto-default.bit.bin > $F/firmware
+cat $F/state
+```
+
+The Zynq FPGA manager reads the file from `/lib/firmware`. The file must be
+a `.bin` file: the `.bit` data without the header, with the bytes of each
+32-bit word swapped. `pluto-bitstream` makes this file with `bit2bin.py`.
+
+To make sure that the PL loaded again, write the scratch register of the ADI
+`cf-ad9361` core before the load, and read it after the load:
+
+| Command                          | Before the load | After the load |
+| -------------------------------- | --------------- | -------------- |
+| `fpga_reg 0x79020008 0xa5a5a5a5` | write           |                |
+| `fpga_reg 0x79020008`            | `0xa5a5a5a5`    | `0x00000000`   |
+| `fpga_reg 0x79020000` (version)  | `0x000a0300`    | `0x000a0300`   |
+
+A load resets the PL registers. The AD9361 drivers stay bound, but the RF
+data path does not operate until the next boot. A load does not stop the
+CPU1 program.
+
 ## 16. Metadata syntax reference
 
 ### 16.1 Assignment operators
@@ -2222,6 +2335,17 @@ dependencies, for example `core-image-minimal`.
 | `scripts/jtag/pluto-jtag-boot.sh --uboot` | Start u-boot from RAM over JTAG.       |
 | `xsdb` then `connect`, `targets`          | Show the JTAG targets.                 |
 | `xsdb` then `mrd 0xF800025C`              | Read `BOOT_MODE`. 0 is JTAG boot mode. |
+
+### 17.6 Remoteproc and FPGA manager
+
+| Command                                                        | Use                                |
+| -------------------------------------------------------------- | ---------------------------------- |
+| `echo <file>.elf > /sys/class/remoteproc/remoteproc0/firmware` | Select the CPU1 program.           |
+| `echo start > /sys/class/remoteproc/remoteproc0/state`         | Start the CPU1 program.            |
+| `echo stop > /sys/class/remoteproc/remoteproc0/state`          | Stop the program. Linux gets CPU1. |
+| `cat /sys/class/remoteproc/remoteproc0/state`                  | Show `offline` or `running`.       |
+| `echo <file>.bin > /sys/class/fpga_manager/fpga0/firmware`     | Load a bitstream into the PL.      |
+| `cat /sys/class/fpga_manager/fpga0/state`                      | Show the FPGA manager state.       |
 
 ## 18. External references
 
