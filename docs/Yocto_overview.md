@@ -98,6 +98,7 @@ This document has three functions:
   - [15.9 Find where a name comes from](#159-find-where-a-name-comes-from)
   - [15.10 Add an application from an external repository](#1510-add-an-application-from-an-external-repository)
   - [15.11 Start a program on CPU1 and load a bitstream from Linux](#1511-start-a-program-on-cpu1-and-load-a-bitstream-from-linux)
+  - [15.12 Start Zephyr on CPU1](#1512-start-zephyr-on-cpu1)
 - [16. Metadata syntax reference](#16-metadata-syntax-reference)
   - [16.1 Assignment operators](#161-assignment-operators)
   - [16.2 Overrides](#162-overrides)
@@ -1216,7 +1217,9 @@ The project builds Zephyr in a separate `west` workspace. The Zephyr board
 - Do not initialize the PL310 L2 cache controller. Linux owns it.
 - Do not initialize the SCU. Linux owns it.
 - Supply a remoteproc resource table.
-- Use RPMsg or a PL UART for the console. Linux owns the PS UART.
+- For the console, write only the TX FIFO of the Linux console UART (PS
+  UART1). Do not configure the UART, use its interrupt, or read its RX path.
+  Linux owns the UART. A PL UART or RPMsg is also permitted.
 - Do not write the SLCR MIO pin configuration. The FSBL and Linux own it. Do not enable Zephyr `pinctrl` for PS pins.
 - Do not access the PS GPIO controller. Do not enable the Zephyr PS GPIO driver (`xlnx,ps-gpio`). Linux owns the controller.
 - Control FPGA I/O through project PL peripherals only (section 10.5).
@@ -1234,6 +1237,43 @@ must agree:
 
 A peripheral must appear in the Linux overlay or in the Zephyr device tree.
 It must not appear in both.
+
+#### Implementation
+
+The board `pluto_cpu1` is in the Zephyr workspace repository `zephyr-common`
+(`boards/adi/pluto_cpu1`). The board manual `README.md` in that directory
+tells how the board operates and why. The board uses Zephyr v4.0.0 without a
+patch. The test application is `applications/pluto_hello`.
+
+The upstream Zynq-7000 support assumes that Zephyr owns the chip. The board
+prevents six upstream behaviors. Four of them were found only on the
+hardware:
+
+| Upstream behavior                                           | Effect on Linux or CPU1                     | Board change                                     |
+| ----------------------------------------------------------- | ------------------------------------------- | ------------------------------------------------ |
+| The GIC driver disables and configures the full distributor | All Linux interrupts stop                   | Own interrupt layer, banked and per-IRQ writes   |
+| The vector table is copied to address 0                     | Zephyr writes Linux memory                  | VBAR points to a table in the image              |
+| The SoC reset hook sets VBAR to 0 and writes the SLCR       | Exceptions go to Linux memory               | `CONFIG_SOC_RESET_HOOK=n`                        |
+| No L1 cache invalidation before the MMU starts              | Random data from the caches after the reset | Invalidate the L1 caches in the early start code |
+| The vector table page is mapped never-execute               | Prefetch abort loop at the first exception  | Second vector table in `.text`                   |
+| RAM is Shareable, and CPU1 starts with ACTLR.SMP = 0        | `STREX` always fails, atomics do not stop   | Set ACTLR.SMP (not ACTLR.FW)                     |
+
+Two more items differ from the upstream Zybo board. Linux sets the global
+timer prescaler to 2, so the Zephyr timer clock is 166,666,665 Hz. And the
+console shares the Linux console UART: Zephyr writes only the TX FIFO and
+adds the prefix `[cpu1] ` to each line.
+
+The board also prepares two later steps. It connects shared interrupts per
+IRQ, for the interrupt line from the project PL interrupt controller. And
+the Zephyr memory map reserves 1 MB at `0x1FE00000` for a FIFO data pipe
+between Linux and Zephyr, for the Zephyr network stack.
+
+| Range                     | Size    | Use                                  |
+| ------------------------- | ------- | ------------------------------------ |
+| `0x1F000000`–`0x1FDFFFFF` | 14 MB   | Zephyr image, data, heap, and stacks |
+| `0x1FE00000`–`0x1FEFFFFF` | 1 MB    | Reserved for the Linux-Zephyr FIFO   |
+| `0x1FF00000`–`0x1FF03FFF` | 16 KB   | RAM console (trace option)           |
+| `0x1FF04000`–`0x1FFFFFFF` | 1008 KB | Free (vrings, RPMsg)                 |
 
 ## 9. FPGA personality model
 
@@ -1659,22 +1699,25 @@ the project HDL default bitstream in P2.
 
 ## 13. Risks
 
-| Risk                                                                                                      | Mitigation                                                                                      |
-| --------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| GCC 15 on Wrynose causes warnings or errors in ADI 6.12 drivers.                                          | Add kernel patches in `meta-pluto-platform`. Disable `-Werror` for specific drivers.            |
-| The IPI port fails or has bugs.                                                                           | Use option A (HDL mailbox).                                                                     |
-| Zephyr changes GIC, L2, or SCU state and stops Linux.                                                     | Apply the rules in 8.5. Test with JTAG attached.                                                |
-| The FIT image exceeds 14 MB and overwrites `qspi-persist`.                                                | `pluto-fit` stops the build at 14 MB. Limit `firmware.dfu` to 14 MB in the u-boot environment.  |
-| A DFU firmware write erases `qspi-persist`.                                                               | Do the hardware checks in section 9.8.2 before use.                                             |
-| A project HDL design uses different PS7 settings.                                                         | The platform contract fixes the PS7 settings (section 9.9).                                     |
-| A personality obeys a different contract version.                                                         | `opkg` dependencies and the load sequence refuse it.                                            |
-| An incorrect HS3 adapter cable damages the board.                                                         | Check pinout and VREF before power-up.                                                          |
-| Linux and Zephyr both access `spi0` or the AD9363 control pins.                                           | Apply the ownership rules in section 10.                                                        |
-| Zephyr accesses the PS GPIO controller and changes Linux pins.                                            | Zephyr uses project PL peripherals only (section 10.5). Do not enable `xlnx,ps-gpio` in Zephyr. |
-| The bitstream, Linux overlay, and Zephyr device tree do not agree.                                        | Review the three items for each personality (section 8.5).                                      |
-| A QSPI write replaces the ADI firmware and its mass-storage update.                                       | Keep the stock u-boot. Use u-boot DFU mode for recovery.                                        |
-| The FIT image is 8,622,286 bytes (limit 14,680,064 bytes). The rootfs has no zImage and no X11 libraries. | Check the size after package additions. Remove packages or compress the bitstream data.         |
-| CPU1 is not guaranteed on the `XC7Z010-1CLG225C4334` part.                                                | Test CPU1 on each board. Keep a single-core Linux boot.                                         |
+| Risk                                                                                                      | Mitigation                                                                                                                             |
+| --------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| GCC 15 on Wrynose causes warnings or errors in ADI 6.12 drivers.                                          | Add kernel patches in `meta-pluto-platform`. Disable `-Werror` for specific drivers.                                                   |
+| The IPI port fails or has bugs.                                                                           | Use option A (HDL mailbox).                                                                                                            |
+| Zephyr changes GIC, L2, or SCU state and stops Linux.                                                     | Apply the rules in 8.5. The `pluto_cpu1` board prevents the known upstream behaviors (8.5). Test with JTAG attached.                   |
+| Zephyr and Linux write the shared console UART at the same time.                                          | Zephyr lines can appear inside Linux lines. Linux can lose a character in a large burst. Use the shared console for debug output only. |
+| Zephyr and Linux change the same `GICD_ICFGRn` register at the same time.                                 | Connect the Zephyr shared interrupts when Zephyr starts. Assign each SPI to one system only.                                           |
+| Zephyr stops after a fatal error, but Linux shows `running`.                                              | Look at the console. Restart CPU1. Add a crash notification with the FIFO doorbell.                                                    |
+| The FIT image exceeds 14 MB and overwrites `qspi-persist`.                                                | `pluto-fit` stops the build at 14 MB. Limit `firmware.dfu` to 14 MB in the u-boot environment.                                         |
+| A DFU firmware write erases `qspi-persist`.                                                               | Do the hardware checks in section 9.8.2 before use.                                                                                    |
+| A project HDL design uses different PS7 settings.                                                         | The platform contract fixes the PS7 settings (section 9.9).                                                                            |
+| A personality obeys a different contract version.                                                         | `opkg` dependencies and the load sequence refuse it.                                                                                   |
+| An incorrect HS3 adapter cable damages the board.                                                         | Check pinout and VREF before power-up.                                                                                                 |
+| Linux and Zephyr both access `spi0` or the AD9363 control pins.                                           | Apply the ownership rules in section 10.                                                                                               |
+| Zephyr accesses the PS GPIO controller and changes Linux pins.                                            | Zephyr uses project PL peripherals only (section 10.5). Do not enable `xlnx,ps-gpio` in Zephyr.                                        |
+| The bitstream, Linux overlay, and Zephyr device tree do not agree.                                        | Review the three items for each personality (section 8.5).                                                                             |
+| A QSPI write replaces the ADI firmware and its mass-storage update.                                       | Keep the stock u-boot. Use u-boot DFU mode for recovery.                                                                               |
+| The FIT image is 8,622,286 bytes (limit 14,680,064 bytes). The rootfs has no zImage and no X11 libraries. | Check the size after package additions. Remove packages or compress the bitstream data.                                                |
+| CPU1 is not guaranteed on the `XC7Z010-1CLG225C4334` part.                                                | Test CPU1 on each board. Keep a single-core Linux boot.                                                                                |
 
 ## 14. Target procedures
 
@@ -2160,6 +2203,34 @@ A load resets the PL registers. The AD9361 drivers stay bound, but the RF
 data path does not operate until the next boot. A load does not stop the
 CPU1 program.
 
+### 15.12 Start Zephyr on CPU1
+
+Yocto does not build Zephyr. The Zephyr workspace builds the ELF with
+`west`. Linux then starts the ELF in the same way as `cpu1-hello`
+(section 15.11). The board manual `boards/adi/pluto_cpu1/README.md` in
+`zephyr-common` gives the full procedure and the troubleshooting.
+
+1. Boot Linux with the AMP device tree (section 15.11).
+2. In the Zephyr workspace, go to `applications/pluto_hello`.
+3. Build: `make BOARD=pluto_cpu1 PRISTINE=y build`.
+4. Copy the ELF to the Pluto and start CPU1: `make deploy`. The target uses
+   ssh to the host `pluto` (`PLUTO_HOST`).
+5. Look at the serial console. The Zephyr lines start with `[cpu1] `.
+
+Expected output:
+
+```
+[cpu1] *** Booting Zephyr OS build v4.0.0 ***
+[cpu1] Hello from Zephyr 4.0.0 on pluto_cpu1
+[cpu1] MPIDR 0x80000001, timer 166666665 Hz
+[cpu1] [00:00:00.000,000] <inf> pluto_hello: count 0, uptime 0 ms
+```
+
+Without a serial cable, build with the trace console. Add
+`CMAKE_OPTS="-DCONFIG_PLUTO_CPU1_TRACE_CONSOLE=y -DCONFIG_UART_CONSOLE=n"` to
+the build command. Then read the output on the Pluto with
+`cat /sys/kernel/debug/remoteproc/remoteproc0/trace0`.
+
 ## 16. Metadata syntax reference
 
 ### 16.1 Assignment operators
@@ -2338,14 +2409,17 @@ dependencies, for example `core-image-minimal`.
 
 ### 17.6 Remoteproc and FPGA manager
 
-| Command                                                        | Use                                |
-| -------------------------------------------------------------- | ---------------------------------- |
-| `echo <file>.elf > /sys/class/remoteproc/remoteproc0/firmware` | Select the CPU1 program.           |
-| `echo start > /sys/class/remoteproc/remoteproc0/state`         | Start the CPU1 program.            |
-| `echo stop > /sys/class/remoteproc/remoteproc0/state`          | Stop the program. Linux gets CPU1. |
-| `cat /sys/class/remoteproc/remoteproc0/state`                  | Show `offline` or `running`.       |
-| `echo <file>.bin > /sys/class/fpga_manager/fpga0/firmware`     | Load a bitstream into the PL.      |
-| `cat /sys/class/fpga_manager/fpga0/state`                      | Show the FPGA manager state.       |
+| Command                                                        | Use                                  |
+| -------------------------------------------------------------- | ------------------------------------ |
+| `echo <file>.elf > /sys/class/remoteproc/remoteproc0/firmware` | Select the CPU1 program.             |
+| `echo start > /sys/class/remoteproc/remoteproc0/state`         | Start the CPU1 program.              |
+| `echo stop > /sys/class/remoteproc/remoteproc0/state`          | Stop the program. Linux gets CPU1.   |
+| `cat /sys/class/remoteproc/remoteproc0/state`                  | Show `offline` or `running`.         |
+| `echo <file>.bin > /sys/class/fpga_manager/fpga0/firmware`     | Load a bitstream into the PL.        |
+| `cat /sys/class/fpga_manager/fpga0/state`                      | Show the FPGA manager state.         |
+| `cat /sys/kernel/debug/remoteproc/remoteproc0/trace0`          | Show the CPU1 trace console.         |
+| `make BOARD=pluto_cpu1 PRISTINE=y build` (Zephyr workspace)    | Build a Zephyr application for CPU1. |
+| `make deploy` (Zephyr workspace)                               | Copy the ELF and restart CPU1.       |
 
 ## 18. External references
 
