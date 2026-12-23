@@ -56,6 +56,7 @@ This document has three functions:
   - [8.3 Kernel configuration fragments](#83-kernel-configuration-fragments)
   - [8.4 Device tree additions](#84-device-tree-additions)
   - [8.5 Zephyr requirements](#85-zephyr-requirements)
+  - [8.6 AMP pipe: `amp-pipe`](#86-amp-pipe-amp-pipe)
 - [9. FPGA personality model](#9-fpga-personality-model)
   - [9.1 Responsibilities](#91-responsibilities)
   - [9.2 Personality contents](#92-personality-contents)
@@ -86,6 +87,7 @@ This document has three functions:
   - [14.3 Serial console](#143-serial-console)
   - [14.4 JTAG RAM boot (no QSPI write)](#144-jtag-ram-boot-no-qspi-write)
   - [14.5 SSH over USB](#145-ssh-over-usb)
+  - [14.6 Network access to Zephyr](#146-network-access-to-zephyr)
 - [15. Yocto how-to](#15-yocto-how-to)
   - [15.1 First build](#151-first-build)
   - [15.2 Change a recipe from a different layer](#152-change-a-recipe-from-a-different-layer)
@@ -653,14 +655,20 @@ meta-pluto-platform/
   recipes-kernel/
     linux/
       linux-pluto_6.12.bb
-      files/amp.cfg               CONFIG_REMOTEPROC=y
+      files/amp.cfg               CONFIG_REMOTEPROC=y, netfilter options for iptables
       files/fpga-overlay.cfg
-      files/zynq-pluto-sdr-revb-amp.dts   Rev.B + CPU1 memory + remoteproc node + qspi-persist
+      files/zynq-pluto-sdr-revb-amp.dts   Rev.B + CPU1 memory + remoteproc and amp-pipe nodes + qspi-persist
     zynq-remoteproc/
       zynq-remoteproc.bb          inherit module
       README.md                   origin, port changes, binding
       files/zynq_remoteproc.c
       files/Makefile
+    amp-pipe/
+      amp-pipe.bb                 inherit module
+      README.md                   device, network interface, shared header, test results
+      files/amp_main.c            link, doorbell, /dev/amp_pipe0
+      files/amp_net.c             network interface amp0
+      files/amp_pipe_shm.h        COPY. The master is in zephyr-common (section 8.6)
   recipes-bsp/
     cpu1-hello/                   bare-metal CPU1 test program (/lib/firmware/cpu1-hello.elf)
     pluto-bitstream/              default bitstream for the FIT image and /lib/firmware (bit2bin.py)
@@ -674,7 +682,7 @@ meta-pluto-platform/
     pluto-usb-gadget/             USB network gadget, udhcpd configuration
   recipes-core/
     packagegroups/                packagegroup-pluto-platform: base packages of all images
-    init-ifupdown/                /etc/network/interfaces (usb0 = 192.168.2.1)
+    init-ifupdown/                /etc/network/interfaces (usb0 = 192.168.2.1, amp0 = 192.168.3.1)
     busybox/                      pluto.cfg: extra applets (base64 for the kitty ssh kitten, devmem, flash_eraseall)
   recipes-support/
     personality/                  personality-runtime: personality tool, boot script, and script functions
@@ -832,7 +840,8 @@ The recipe also installs the project device tree `zynq-pluto-sdr-revb-amp.dts`.
 A `do_configure:prepend` function copies it into `arch/arm/boot/dts/xilinx/`.
 `KERNEL_DEVICETREE` in `conf/machine/pluto.conf` adds `xilinx/zynq-pluto-sdr-revb-amp.dtb`.
 
-The `amp.cfg` fragment sets `CONFIG_REMOTEPROC=y`. The fragment
+The `amp.cfg` fragment sets `CONFIG_REMOTEPROC=y` and the netfilter options for
+`iptables` (section 8.3). The fragment
 `fpga-overlay.cfg` comes in phase P2.
 
 ### 6.6 Kernel configuration procedure
@@ -1096,8 +1105,7 @@ two locations:
 | `/lib/firmware/pluto-default.bit.bin` | `fpga_load_default` loads it (section 9.2). |
 
 The default bitstream must agree with the AXI peripherals in the Linux base
-device tree. It must contain the platform contract items, for example the IPI
-mailbox (section 9.9).
+device tree. It must contain the platform contract items (section 9.9).
 
 ### 7.7 ADI JTAG bootstrap files
 
@@ -1123,14 +1131,14 @@ and the ADI HDL and Vivado output.
 
 ### 8.1 Remoteproc driver
 
-| Item              | Value                                                                        |
-| ----------------- | ---------------------------------------------------------------------------- |
-| Source repository | `https://github.com/Xilinx/linux-xlnx.git`                                   |
-| Source branch     | `xlnx_rebase_v6.1_LTS` (commit `79905dcde453`)                               |
-| Source file       | `drivers/remoteproc/zynq_remoteproc.c`                                       |
-| Build             | `zynq-remoteproc.bb`, `inherit module` (section 6.7)                         |
-| Details           | `meta-pluto-platform/recipes-kernel/zynq-remoteproc/README.md`               |
-| Status            | Start, stop, and restart of an ELF program on CPU1 operate. No IPI, no RPMsg |
+| Item              | Value                                                                |
+| ----------------- | -------------------------------------------------------------------- |
+| Source repository | `https://github.com/Xilinx/linux-xlnx.git`                           |
+| Source branch     | `xlnx_rebase_v6.1_LTS` (commit `79905dcde453`)                       |
+| Source file       | `drivers/remoteproc/zynq_remoteproc.c`                               |
+| Build             | `zynq-remoteproc.bb`, `inherit module` (section 6.7)                 |
+| Details           | `meta-pluto-platform/recipes-kernel/zynq-remoteproc/README.md`       |
+| Status            | Start, stop, and restart of an ELF program on CPU1 operate. No RPMsg |
 
 Main port items for kernel 6.12 (the README has the full list):
 
@@ -1138,19 +1146,28 @@ Main port items for kernel 6.12 (the README has the full list):
 | ------------------------------------------ | ------------------------------------------------------------------------ |
 | `remove_cpu(1)`, `add_cpu(1)`              | No change. The kernel exports them.                                      |
 | `zynq_cpun_start()`                        | No change. The ADI kernel exports this symbol.                           |
-| `gic_send_sgi()`, SGI mapping              | Removed. Not available to modules in 6.12. The IPI comes later (8.2).    |
+| `gic_send_sgi()`, SGI mapping              | Removed. The `amp-pipe` module supplies the interrupt (8.2).             |
 | Carve-outs in `parse_fw`                   | Moved to `prepare` with `alloc` and `release` callbacks. `is_iomem` set. |
 | `rproc_alloc()`, `rproc_add()`, `remove()` | Replaced with `devm_rproc_alloc()` and `devm_rproc_add()`.               |
 
 ### 8.2 Inter-processor interrupt
 
-The driver needs an interrupt in each direction between CPU0 and CPU1. Two
-options exist:
+CPU0 and CPU1 signal each other with a software generated interrupt (SGI) of
+the GIC. The `amp-pipe` module uses it as its doorbell (section 8.6). No kernel
+patch is necessary, and the interrupt operates with any bitstream.
 
-| Option          | Description                                                                   | Kernel patch |
-| --------------- | ----------------------------------------------------------------------------- | ------------ |
-| A (recommended) | The project HDL adds a mailbox or doorbell register with PL-to-PS interrupts. | No           |
-| B               | A kernel patch adds an SGI hook for the module.                               | Yes          |
+| Item                | Value                                                                         |
+| ------------------- | ----------------------------------------------------------------------------- |
+| Interrupt           | SGI 15 in each direction. Each CPU has its own copy of the SGI state.         |
+| Linux SGIs          | Linux uses SGI 0 to 7. SGI 8 to 15 are free.                                  |
+| Linux, receive      | `irq_create_fwspec_mapping()` and `request_percpu_irq()`                      |
+| Linux, send         | `ipi_send_single()` to CPU1                                                   |
+| Zephyr, receive     | `IRQ_CONNECT()` and `irq_enable()`                                            |
+| Zephyr, send        | `pluto_cpu1_sgi_to_linux()` writes `GICD_SGIR`                                |
+| Selection of an SGI | Property `doorbell-sgi` in the two device trees. The values must be the same. |
+
+The kernel exports the Linux functions to modules. A PL mailbox is an
+alternative if a project needs more interrupts.
 
 ### 8.3 Kernel configuration fragments
 
@@ -1170,15 +1187,18 @@ CONFIG_FPGA_BRIDGE=y
 `zynq_pluto_defconfig` does not set `CONFIG_REMOTEPROC`, `CONFIG_RPMSG_VIRTIO`,
 `CONFIG_OF_OVERLAY`, or `CONFIG_FPGA_BRIDGE` (examined in `/proc/config.gz` on the target). The
 `amp.cfg` fragment in the layer sets `CONFIG_REMOTEPROC=y` now. Add the other
-options when RPMsg and overlays come. `zynq_pluto_defconfig` sets the options
+options when RPMsg and overlays come. `amp.cfg` also sets the netfilter, NAT, and
+`iptables` options for the port forwards (section 9.2). They are built in, so
+the image needs no kernel module packages for them. `zynq_pluto_defconfig` sets the options
 that `qspi-persist` needs: `CONFIG_MTD`, `CONFIG_MTD_SPI_NOR`,
 `CONFIG_SPI_ZYNQ_QSPI`, and `CONFIG_JFFS2_FS`.
 
 ### 8.4 Device tree additions
 
 - A `reserved-memory` node with `no-map` for the Zephyr image.
-- A `reserved-memory` region for vrings and the shared buffer.
+- A `reserved-memory` region for the AMP pipe, and one for the trace buffer and other shared memory.
 - A remoteproc node for the `zynq-remoteproc` module.
+- An `amp-pipe` node for the `amp-pipe` module (section 8.6).
 - An `fpga-region` node for personality overlays.
 - The QSPI partitions `qspi-linux` (14 MB) and `qspi-persist` (16 MB) in place of the stock 30 MB `qspi-linux` (section 9.8.2).
 - `spi0` with `status = "disabled"`. Section 10 gives the reason.
@@ -1190,18 +1210,24 @@ changes in P2.
 Current state: `recipes-kernel/linux/files/zynq-pluto-sdr-revb-amp.dts`
 includes `zynq-pluto-sdr-revb.dts` and has these changes:
 
-| Item                            | Value                                                   |
-| ------------------------------- | ------------------------------------------------------- |
-| `reserved-memory/cpu1@1f000000` | `0x1f000000`, 16 MB, `no-map`. CPU1 program memory.     |
-| `remoteproc-cpu1`               | `compatible = "xlnx,zynq_remoteproc"`, `memory-region`. |
-| `partition@qspi-linux`          | 14 MB in place of 30 MB.                                |
-| `partition@qspi-persist`        | `0x1000000`, 16 MB.                                     |
-| `partition@qspi-fsbl-uboot`     | `read-only`. Linux does not write the bootloader.       |
+| Item                                   | Value                                                                             |
+| -------------------------------------- | --------------------------------------------------------------------------------- |
+| `reserved-memory/cpu1@1f000000`        | `0x1f000000`, 14 MB, `no-map`. CPU1 program memory.                               |
+| `reserved-memory/amp-pipe@1fe00000`    | `0x1fe00000`, 1 MB, `no-map`. AMP pipe (section 8.6).                             |
+| `reserved-memory/cpu1-shared@1ff00000` | `0x1ff00000`, 1 MB, `no-map`. Trace buffer and other shared memory.               |
+| `remoteproc-cpu1`                      | `compatible = "xlnx,zynq_remoteproc"`. Uses the program area and the shared area. |
+| `amp-pipe`                             | `compatible = "cweave72,amp-pipe"`. Uses the pipe area and SGI 15.                |
+| `partition@qspi-linux`                 | 14 MB in place of 30 MB.                                                          |
+| `partition@qspi-persist`               | `0x1000000`, 16 MB.                                                               |
+| `partition@qspi-fsbl-uboot`            | `read-only`. Linux does not write the bootloader.                                 |
 
 Linux uses `0x00000000`–`0x1effffff` (496 MB). The last 4 KB page of the area
-(`0x1ffff000`) is the `cpu1-hello` status block. Split the area into program,
-vring, and buffer areas when RPMsg comes. The FIT image uses this device tree
-for Rev.B.
+(`0x1ffff000`) is the `cpu1-hello` status block. The FIT image uses this device
+tree for Rev.B.
+
+Do not give the pipe area to the remoteproc node. Remoteproc maps its areas as
+non-cacheable memory, but the `amp-pipe` module maps the pipe as cacheable
+memory. One area must not have two different mappings.
 
 The stock u-boot puts the initramfs near the top of the Linux memory. On
 Rev.B, it ends at approximately `0x1eb29000`, below the CPU1 area. The stock environment sets
@@ -1253,34 +1279,97 @@ tells how the board operates and why. The board uses Zephyr v4.0.0 without a
 patch. The test application is `applications/pluto_hello`.
 
 The upstream Zynq-7000 support assumes that Zephyr owns the chip. The board
-prevents six upstream behaviors. Four of them were found only on the
-hardware:
+prevents seven upstream behaviors. Only the tests on the hardware showed five
+of them:
 
-| Upstream behavior                                           | Effect on Linux or CPU1                     | Board change                                     |
-| ----------------------------------------------------------- | ------------------------------------------- | ------------------------------------------------ |
-| The GIC driver disables and configures the full distributor | All Linux interrupts stop                   | Own interrupt layer, banked and per-IRQ writes   |
-| The vector table is copied to address 0                     | Zephyr writes Linux memory                  | VBAR points to a table in the image              |
-| The SoC reset hook sets VBAR to 0 and writes the SLCR       | Exceptions go to Linux memory               | `CONFIG_SOC_RESET_HOOK=n`                        |
-| No L1 cache invalidation before the MMU starts              | Random data from the caches after the reset | Invalidate the L1 caches in the early start code |
-| The vector table page is mapped never-execute               | Prefetch abort loop at the first exception  | Second vector table in `.text`                   |
-| RAM is Shareable, and CPU1 starts with ACTLR.SMP = 0        | `STREX` always fails, atomics do not stop   | Set ACTLR.SMP (not ACTLR.FW)                     |
+| Upstream behavior                                           | Effect on Linux or CPU1                                     | Board change                                     |
+| ----------------------------------------------------------- | ----------------------------------------------------------- | ------------------------------------------------ |
+| The GIC driver disables and configures the full distributor | All Linux interrupts stop                                   | Own interrupt layer, banked and per-IRQ writes   |
+| The vector table is copied to address 0                     | Zephyr writes Linux memory                                  | VBAR points to a table in the image              |
+| The SoC reset hook sets VBAR to 0 and writes the SLCR       | Exceptions go to Linux memory                               | `CONFIG_SOC_RESET_HOOK=n`                        |
+| No L1 cache invalidation before the MMU starts              | Random data from the caches after the reset                 | Invalidate the L1 caches in the early start code |
+| The vector table page is mapped never-execute               | Prefetch abort loop at the first exception                  | Second vector table in `.text`                   |
+| RAM is Shareable, and CPU1 starts with ACTLR.SMP = 0        | `STREX` always fails, atomics do not stop                   | Set ACTLR.SMP (not ACTLR.FW)                     |
+| The branch prediction stays off after the reset             | CPU1 runs slowly. The AMP pipe has one quarter of its speed | Set SCTLR.Z in the early start code              |
 
 Two more items differ from the upstream Zybo board. Linux sets the global
 timer prescaler to 2, so the Zephyr timer clock is 166,666,665 Hz. And the
 console shares the Linux console UART: Zephyr writes only the TX FIFO and
 adds the prefix `[cpu1] ` to each line.
 
-The board also prepares two later steps. It connects shared interrupts per
-IRQ, for the interrupt line from the project PL interrupt controller. And
-the Zephyr memory map reserves 1 MB at `0x1FE00000` for a FIFO data pipe
-between Linux and Zephyr, for the Zephyr network stack.
+The board also prepares a later step. It connects shared interrupts per IRQ,
+for the interrupt line from the project PL interrupt controller.
+
+Memory map:
 
 | Range                     | Size    | Use                                  |
 | ------------------------- | ------- | ------------------------------------ |
 | `0x1F000000`–`0x1FDFFFFF` | 14 MB   | Zephyr image, data, heap, and stacks |
-| `0x1FE00000`–`0x1FEFFFFF` | 1 MB    | Reserved for the Linux-Zephyr FIFO   |
+| `0x1FE00000`–`0x1FEFFFFF` | 1 MB    | AMP pipe (section 8.6)               |
 | `0x1FF00000`–`0x1FF03FFF` | 16 KB   | RAM console (trace option)           |
 | `0x1FF04000`–`0x1FFFFFFF` | 1008 KB | Free (vrings, RPMsg)                 |
+
+### 8.6 AMP pipe: `amp-pipe`
+
+The AMP pipe moves data between Linux and Zephyr through shared memory. It
+gives a data channel for programs and a network link to the Zephyr network
+stack.
+
+| Part          | Linux                                | Zephyr (`zephyr-common`)                        |
+| ------------- | ------------------------------------ | ----------------------------------------------- |
+| Core driver   | Module `amp_pipe.ko` (`amp-pipe.bb`) | `drivers/amp_pipe`, `CONFIG_AMP_PIPE`           |
+| Data channel  | `/dev/amp_pipe0`                     | `amp_pipe_read()`, `amp_pipe_write()`           |
+| Network link  | Interface `amp0`, `192.168.3.1/24`   | `drivers/net/eth_amppipe`, `CONFIG_ETH_AMPPIPE` |
+| Doorbell      | SGI 15 (section 8.2)                 | SGI 15                                          |
+| Shared header | `files/amp_pipe_shm.h` (copy)        | `drivers/amp_pipe/amp_pipe_shm.h` (master)      |
+
+Details of the device, the interface, and the test results:
+`meta-pluto-platform/recipes-kernel/amp-pipe/README.md`.
+
+#### Shared memory
+
+| Offset    | Size       | Content                                    |
+| --------- | ---------- | ------------------------------------------ |
+| `0x00000` | 4 KB       | States of the two systems and ring indexes |
+| `0x02000` | 2 x 256 KB | Network rings, one for each direction      |
+| `0x82000` | 2 x 128 KB | Data rings, one for each direction         |
+
+Linux clears the rings before each start of CPU1. The link comes up when
+Zephyr is ready. It goes down when CPU1 stops.
+
+#### Shared header: two copies
+
+The header `amp_pipe_shm.h` defines the shared memory. Yocto does not read the
+Zephyr workspace, so the layer has a **copy** of the header. The two files must
+be identical. To change the header:
+
+1. Change the master in `zephyr-common`.
+2. If the layout or the protocol changes, increment `AMP_ABI_VERSION`.
+3. Run the test `tests/amp_pipe` in `zephyr-common`.
+4. Copy the master to `meta-pluto-platform/recipes-kernel/amp-pipe/files/`.
+5. Run `scripts/check-amp-pipe-abi.sh`.
+
+The link stays down if the two systems have different ABI versions.
+
+#### Network
+
+```
+client -- usb0 192.168.2.1:15201 -- iptables DNAT -- amp0 192.168.3.1 ==== Zephyr 192.168.3.2:5201
+```
+
+`amp0` is a routed interface with its own subnet. The platform sets its address
+at boot. The Zephyr application sets its own address and the gateway
+`192.168.3.1`. The `usb0` configuration does not change.
+
+A personality forwards ports of the Pluto to Zephyr (section 9.2). The Zephyr
+server sees the address of the client, because the DNAT rule changes only the
+destination.
+
+| Client           | Address                                     |
+| ---------------- | ------------------------------------------- |
+| Program on Linux | `192.168.3.2:<Zephyr port>`                 |
+| Host PC on USB   | `192.168.2.1:<forwarded port>`              |
+| Different LAN PC | A tunnel through the host PC (section 14.6) |
 
 ## 9. FPGA personality model
 
@@ -1351,17 +1440,23 @@ esac
 `/usr/lib/personality/functions.sh` supplies these functions. File names are
 relative to `/lib/firmware`.
 
-| Function                             | Operation                                                    |
-| ------------------------------------ | ------------------------------------------------------------ |
-| `fpga_load <file>`                   | Loads a bitstream. Makes sure that the state is `operating`. |
-| `fpga_load_default`                  | Loads `pluto-default.bit.bin`.                               |
-| `cpu1_start <file>`                  | Stops CPU1 if it runs. Then starts CPU1 with the ELF.        |
-| `cpu1_stop`                          | Stops CPU1 if it runs.                                       |
-| `drv_unbind <bus> <driver> <device>` | Removes a device from its driver.                            |
-| `drv_bind <bus> <driver> <device>`   | Attaches a device to its driver.                             |
-| `overlay_apply <file>`               | Applies an overlay through configfs. Not tested on hardware. |
-| `overlay_remove`                     | Removes the overlay. Not tested on hardware.                 |
-| `log <message>`                      | Writes a message to stderr and syslog.                       |
+| Function                                              | Operation                                                               |
+| ----------------------------------------------------- | ----------------------------------------------------------------------- |
+| `fpga_load <file>`                                    | Loads a bitstream. Makes sure that the state is `operating`.            |
+| `fpga_load_default`                                   | Loads `pluto-default.bit.bin`.                                          |
+| `cpu1_start <file>`                                   | Stops CPU1 if it runs. Then starts CPU1 with the ELF.                   |
+| `cpu1_stop`                                           | Stops CPU1 if it runs.                                                  |
+| `drv_unbind <bus> <driver> <device>`                  | Removes a device from its driver.                                       |
+| `drv_bind <bus> <driver> <device>`                    | Attaches a device to its driver.                                        |
+| `port_forward_add <port> <address>:<port> [tcp\|udp]` | Forwards a port of the Pluto, for example to Zephyr. Sets `ip_forward`. |
+| `port_forward_remove`                                 | Removes all port forwards. Restores `ip_forward`.                       |
+| `overlay_apply <file>`                                | Applies an overlay through configfs. Not tested on hardware.            |
+| `overlay_remove`                                      | Removes the overlay. Not tested on hardware.                            |
+| `log <message>`                                       | Writes a message to stderr and syslog.                                  |
+
+The port forwards are DNAT rules in the `nat` chain `personality`. The chain
+exists only while a personality has port forwards. These functions need the
+contract version 1.2.
 
 ### 9.3 Manifest: `personality.conf`
 
@@ -1492,6 +1587,16 @@ A driver probe reads the ADI cores. If the default bitstream is not in the
 PL, the read can cause an external abort in the kernel. `20_load_fpga.sh`
 makes the file `/run/personality/pluto-demo.pl` while its bitstream is in the
 PL. If the file exists, `10_adi_unbind.sh` does not bind the drivers.
+
+#### 9.7.4 Example: `pluto-net`
+
+The scripts are in `pluto-net/init/` in `pluto-personalities`. The personality
+has no bitstream.
+
+| Script             | `start`                                    | `stop`                     |
+| ------------------ | ------------------------------------------ | -------------------------- |
+| `30_start_cpu1.sh` | Starts `zephyr.elf` on CPU1.               | Stops CPU1.                |
+| `40_iptables.sh`   | Forwards port 15201 to `192.168.3.2:5201`. | Removes the port forwards. |
 
 ### 9.8 Storage
 
@@ -1628,8 +1733,8 @@ and each Zephyr board must obey. The platform publishes it in
 | Item                  | Content                                                                                                              |
 | --------------------- | -------------------------------------------------------------------------------------------------------------------- |
 | CPU1 memory           | Address and size of the Zephyr carve-out.                                                                            |
-| Shared memory         | Address and size of the vrings and the shared buffer.                                                                |
-| IPI mailbox           | PL address and interrupt numbers (section 8.2).                                                                      |
+| Shared memory         | Address, size, and layout of the AMP pipe (section 8.6).                                                             |
+| Doorbell              | SGI 15 in each direction (section 8.2).                                                                              |
 | Resource table        | Format and location that the remoteproc driver expects.                                                              |
 | PS7 configuration     | DDR, MIO, and default PL clock settings. The FSBL sets them. Each project HDL design must use the same PS7 settings. |
 | Reserved PL addresses | AXI address ranges that the platform uses. Projects must not use them.                                               |
@@ -1643,7 +1748,8 @@ Contract versions use `MAJOR.MINOR`:
 | Compatible addition | `MINOR` + 1    | They continue to operate.         |
 | Incompatible change | `MAJOR` + 1    | `opkg` refuses them.              |
 
-The `personality-runtime` package version is the contract version.
+The `personality-runtime` package version is the contract version. Version 1.2
+adds `port_forward_add` and `port_forward_remove`.
 
 ### 9.10 Limits
 
@@ -1816,7 +1922,7 @@ identifies Rev.A before the XADC read.
 | P0 Workspace             | Submodules, `init_build.sh`, `.gitignore`, `meta-pluto-platform` skeleton, templates                                                       | `bitbake-layers show-layers` lists all layers. `bitbake -p` parses without errors.                                                                          |
 | P1 Linux                 | Machine, distro, kernel, device tree, initramfs, FIT                                                                                       | DFU RAM boot gives a login prompt on `ttyPS0`. QSPI boot from `pluto.frm` gives a login prompt.                                                             |
 | P2 Personalities         | Platform default bitstream, `personality` tool and boot script, `pluto-personalities` packages, `qspi-persist`, platform contract document | A package made outside Yocto installs, starts, and stops. A stored package starts after a power cycle. A DFU firmware write does not change `qspi-persist`. |
-| P3 AMP                   | `zynq-remoteproc` module, Zephyr `pluto_cpu1` board, RPMsg                                                                                 | Zephyr starts on CPU1. Stop and restart operate correctly. RPMsg sends messages in both directions.                                                         |
+| P3 AMP                   | `zynq-remoteproc` module, Zephyr `pluto_cpu1` board, `amp-pipe` module                                                                     | Zephyr starts on CPU1. Stop and restart operate correctly. The AMP pipe moves data and network traffic in both directions.                                  |
 | P4 Boot chain (optional) | FSBL or u-boot SPL from project HDL `ps7_init`, `boot.bin`, `meta-arm`, `meta-xilinx-core`                                                 | JTAG recovery operates. QSPI boot operates with the new `boot.bin`.                                                                                         |
 
 During P1, use any bitstream that agrees with the device tree. Replace it with
@@ -1824,26 +1930,27 @@ the project HDL default bitstream in P2.
 
 ## 13. Risks
 
-| Risk                                                                                                      | Mitigation                                                                                                                             |
-| --------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| GCC 15 on Wrynose causes warnings or errors in ADI 6.12 drivers.                                          | Add kernel patches in `meta-pluto-platform`. Disable `-Werror` for specific drivers.                                                   |
-| The IPI port fails or has bugs.                                                                           | Use option A (HDL mailbox).                                                                                                            |
-| Zephyr changes GIC, L2, or SCU state and stops Linux.                                                     | Apply the rules in 8.5. The `pluto_cpu1` board prevents the known upstream behaviors (8.5). Test with JTAG attached.                   |
-| Zephyr and Linux write the shared console UART at the same time.                                          | Zephyr lines can appear inside Linux lines. Linux can lose a character in a large burst. Use the shared console for debug output only. |
-| Zephyr and Linux change the same `GICD_ICFGRn` register at the same time.                                 | Connect the Zephyr shared interrupts when Zephyr starts. Assign each SPI to one system only.                                           |
-| Zephyr stops after a fatal error, but Linux shows `running`.                                              | Look at the console. Restart CPU1. Add a crash notification with the FIFO doorbell.                                                    |
-| The FIT image exceeds 14 MB and overwrites `qspi-persist`.                                                | `pluto-fit` stops the build at 14 MB. Limit `firmware.dfu` to 14 MB in the u-boot environment.                                         |
-| A DFU firmware write erases `qspi-persist`.                                                               | Tested with a 9.3 MB image: the write does not change `qspi-persist` (section 9.8.2).                                                  |
-| A crash leaves the flash in the upper bank. The board then does not boot until a power cycle.             | The `personality` tool selects the lower bank after each use of `/persist` (section 9.8.2).                                            |
-| A project HDL design uses different PS7 settings.                                                         | The platform contract fixes the PS7 settings (section 9.9).                                                                            |
-| A personality obeys a different contract version.                                                         | The `opkg` dependencies refuse it.                                                                                                     |
-| An incorrect HS3 adapter cable damages the board.                                                         | Check pinout and VREF before power-up.                                                                                                 |
-| Linux and Zephyr both access `spi0` or the AD9363 control pins.                                           | Apply the ownership rules in section 10.                                                                                               |
-| Zephyr accesses the PS GPIO controller and changes Linux pins.                                            | Zephyr uses project PL peripherals only (section 10.5). Do not enable `xlnx,ps-gpio` in Zephyr.                                        |
-| The bitstream, Linux overlay, and Zephyr device tree do not agree.                                        | Review the three items for each personality (section 8.5).                                                                             |
-| A QSPI write replaces the ADI firmware and its mass-storage update.                                       | Keep the stock u-boot. Use u-boot DFU mode for recovery.                                                                               |
-| The FIT image is 9,752,530 bytes (limit 14,680,064 bytes). The rootfs has no zImage and no X11 libraries. | Check the size after package additions. Remove packages or compress the bitstream data.                                                |
-| CPU1 is not guaranteed on the `XC7Z010-1CLG225C4334` part.                                                | Test CPU1 on each board. Keep a single-core Linux boot.                                                                                |
+| Risk                                                                                                       | Mitigation                                                                                                                             |
+| ---------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| GCC 15 on Wrynose causes warnings or errors in ADI 6.12 drivers.                                           | Add kernel patches in `meta-pluto-platform`. Disable `-Werror` for specific drivers.                                                   |
+| The two copies of `amp_pipe_shm.h` become different.                                                       | Run `scripts/check-amp-pipe-abi.sh`. The link stays down if the ABI versions are different.                                            |
+| Zephyr changes GIC, L2, or SCU state and stops Linux.                                                      | Apply the rules in 8.5. The `pluto_cpu1` board prevents the known upstream behaviors (8.5). Test with JTAG attached.                   |
+| Zephyr and Linux write the shared console UART at the same time.                                           | Zephyr lines can appear inside Linux lines. Linux can lose a character in a large burst. Use the shared console for debug output only. |
+| Zephyr and Linux change the same `GICD_ICFGRn` register at the same time.                                  | Connect the Zephyr shared interrupts when Zephyr starts. Assign each SPI to one system only.                                           |
+| Zephyr stops after a fatal error, but Linux shows `running`.                                               | Look at the console. Restart CPU1. Add a crash notification with the AMP pipe doorbell.                                                |
+| The FIT image exceeds 14 MB and overwrites `qspi-persist`.                                                 | `pluto-fit` stops the build at 14 MB. Limit `firmware.dfu` to 14 MB in the u-boot environment.                                         |
+| A DFU firmware write erases `qspi-persist`.                                                                | Tested with a 9.3 MB image: the write does not change `qspi-persist` (section 9.8.2).                                                  |
+| A crash leaves the flash in the upper bank. The board then does not boot until a power cycle.              | The `personality` tool selects the lower bank after each use of `/persist` (section 9.8.2).                                            |
+| A project HDL design uses different PS7 settings.                                                          | The platform contract fixes the PS7 settings (section 9.9).                                                                            |
+| A client sends unwanted data to a forwarded port. The RPC server has no authentication.                    | Forward only the necessary ports. Use the Pluto only on a trusted network.                                                             |
+| A personality obeys a different contract version.                                                          | The `opkg` dependencies refuse it.                                                                                                     |
+| An incorrect HS3 adapter cable damages the board.                                                          | Check pinout and VREF before power-up.                                                                                                 |
+| Linux and Zephyr both access `spi0` or the AD9363 control pins.                                            | Apply the ownership rules in section 10.                                                                                               |
+| Zephyr accesses the PS GPIO controller and changes Linux pins.                                             | Zephyr uses project PL peripherals only (section 10.5). Do not enable `xlnx,ps-gpio` in Zephyr.                                        |
+| The bitstream, Linux overlay, and Zephyr device tree do not agree.                                         | Review the three items for each personality (section 8.5).                                                                             |
+| A QSPI write replaces the ADI firmware and its mass-storage update.                                        | Keep the stock u-boot. Use u-boot DFU mode for recovery.                                                                               |
+| The FIT image is 10,085,438 bytes (limit 14,680,064 bytes). The rootfs has no zImage and no X11 libraries. | Check the size after package additions. Remove packages or compress the bitstream data.                                                |
+| CPU1 is not guaranteed on the `XC7Z010-1CLG225C4334` part.                                                 | Test CPU1 on each board. Keep a single-core Linux boot.                                                                                |
 
 ## 14. Target procedures
 
@@ -2024,6 +2131,36 @@ Boot messages with no effect on operation:
 | `hwclock: can't open '/dev/misc/rtc'`                      | The Pluto has no RTC. The clock starts at the `/etc/timestamp` date.                                           |
 | `grep: /var/volatile/tmp/tmp_volatile.<pid>: No such file` | `populate-volatile.sh` makes `/var/volatile/tmp` after it uses it. The directories are correct after the boot. |
 | `Generating 2048 bit rsa key, this may take a while...`    | Dropbear makes a new host key at each boot (about 2 s).                                                        |
+
+### 14.6 Network access to Zephyr
+
+The Zephyr application must have the network driver (section 8.6). Example:
+the personality `pluto-net`, which has an RPC server.
+
+From the host PC:
+
+1. On the Pluto, run `personality start pluto-net`.
+2. On the host, run `rtosutils-cli --ip 192.168.2.1 --port 15201 get-tasks`.
+
+From a different PC on the LAN, use an SSH tunnel through the host PC. The
+Pluto is only on the USB link, so the LAN cannot reach it. The tunnel does not
+change the firewall of the host.
+
+1. On the host PC, run `ssh -N -g -L 15201:192.168.3.2:5201 root@192.168.2.1`.
+2. On the LAN PC, connect to port 15201 of the host PC.
+
+`-g` opens the port for all PCs on the LAN. The RPC server has no
+authentication. Without `-g`, only the host PC can use the tunnel. The tunnel
+does not use the port forward of the personality.
+
+On the Pluto, these commands show the state:
+
+| Command                                       | Expected output                             |
+| --------------------------------------------- | ------------------------------------------- |
+| `cat /sys/bus/platform/devices/amp-pipe/link` | `up` while a program with the AMP pipe runs |
+| `cat /sys/class/net/amp0/carrier`             | `1` while the Zephyr network driver runs    |
+| `ping 192.168.3.2`                            | A reply from Zephyr                         |
+| `iptables -t nat -S personality`              | The port forwards of the active personality |
 
 ## 15. Yocto how-to
 
@@ -2578,17 +2715,18 @@ dependencies, for example `core-image-minimal`.
 
 For the personality commands, see section 9.6.
 
-| Command                                                        | Use                                  |
-| -------------------------------------------------------------- | ------------------------------------ |
-| `echo <file>.elf > /sys/class/remoteproc/remoteproc0/firmware` | Select the CPU1 program.             |
-| `echo start > /sys/class/remoteproc/remoteproc0/state`         | Start the CPU1 program.              |
-| `echo stop > /sys/class/remoteproc/remoteproc0/state`          | Stop the program. Linux gets CPU1.   |
-| `cat /sys/class/remoteproc/remoteproc0/state`                  | Show `offline` or `running`.         |
-| `echo <file>.bin > /sys/class/fpga_manager/fpga0/firmware`     | Load a bitstream into the PL.        |
-| `cat /sys/class/fpga_manager/fpga0/state`                      | Show the FPGA manager state.         |
-| `cat /sys/kernel/debug/remoteproc/remoteproc0/trace0`          | Show the CPU1 trace console.         |
-| `make BOARD=pluto_cpu1 PRISTINE=y build` (Zephyr workspace)    | Build a Zephyr application for CPU1. |
-| `make deploy` (Zephyr workspace)                               | Copy the ELF and restart CPU1.       |
+| Command                                                        | Use                                     |
+| -------------------------------------------------------------- | --------------------------------------- |
+| `echo <file>.elf > /sys/class/remoteproc/remoteproc0/firmware` | Select the CPU1 program.                |
+| `echo start > /sys/class/remoteproc/remoteproc0/state`         | Start the CPU1 program.                 |
+| `echo stop > /sys/class/remoteproc/remoteproc0/state`          | Stop the program. Linux gets CPU1.      |
+| `cat /sys/class/remoteproc/remoteproc0/state`                  | Show `offline` or `running`.            |
+| `echo <file>.bin > /sys/class/fpga_manager/fpga0/firmware`     | Load a bitstream into the PL.           |
+| `cat /sys/class/fpga_manager/fpga0/state`                      | Show the FPGA manager state.            |
+| `cat /sys/kernel/debug/remoteproc/remoteproc0/trace0`          | Show the CPU1 trace console.            |
+| `make BOARD=pluto_cpu1 PRISTINE=y build` (Zephyr workspace)    | Build a Zephyr application for CPU1.    |
+| `make deploy` (Zephyr workspace)                               | Copy the ELF and restart CPU1.          |
+| `cat /sys/bus/platform/devices/amp-pipe/link`                  | Show the AMP pipe link, `up` or `down`. |
 
 ## 18. External references
 

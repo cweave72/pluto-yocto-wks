@@ -126,6 +126,28 @@ ssh root@192.168.2.1
 The host keys change at each boot. See `docs/Yocto_overview.md` section 14.5
 for an `~/.ssh/config` entry that stops the warning.
 
+## Network link to Zephyr
+
+Linux and Zephyr on CPU1 have a network link through shared memory.
+
+| Side   | Address                     |
+| ------ | --------------------------- |
+| Linux  | `192.168.3.1` on `amp0`     |
+| Zephyr | `192.168.3.2` (application) |
+
+A personality forwards ports of the Pluto to Zephyr. The personality
+`pluto-net` forwards port 15201 to the RPC server of Zephyr:
+
+```
+rtosutils-cli --ip 192.168.2.1 --port 15201 get-tasks
+```
+
+For access from a different PC on the LAN, see `docs/Yocto_overview.md`
+section 14.6. For the design, see section 8.6.
+
+The header `amp_pipe_shm.h` of the link is a copy of the file in
+`zephyr-common`. `scripts/check-amp-pipe-abi.sh` compares the two files.
+
 ## Personalities
 
 A personality is an `.ipk` package with ordered scripts, a bitstream, and a
@@ -152,6 +174,7 @@ different directory. Run the Pluto commands as `root` on the Pluto.
 | Build the FIT image                                       | `bitbake pluto-fit`                                                                               |
 | Build a Zephyr application (its directory)                | `make BOARD=pluto_cpu1 PRISTINE=y build`                                                          |
 | Convert a bitstream to `.bit.bin`                         | `python3 meta-pluto-platform/recipes-bsp/pluto-bitstream/files/bit2bin.py <in.bit> <out.bit.bin>` |
+| Compare the two copies of the AMP pipe header             | `scripts/check-amp-pipe-abi.sh`                                                                   |
 | Make a personality package (`pluto-personalities/<name>`) | `make ipk`                                                                                        |
 
 ### Boot and connect (host)
@@ -215,6 +238,9 @@ tests without a personality. File names are relative to `/lib/firmware`.
 | Start CPU1                      | `echo start > /sys/class/remoteproc/remoteproc0/state`         |
 | Stop CPU1                       | `echo stop > /sys/class/remoteproc/remoteproc0/state`          |
 | Show the CPU1 state             | `cat /sys/class/remoteproc/remoteproc0/state`                  |
+| Show the link to Zephyr         | `cat /sys/bus/platform/devices/amp-pipe/link`                  |
+| Test the network link to Zephyr | `ping 192.168.3.2`                                             |
+| Show the port forwards          | `iptables -t nat -S personality`                               |
 | Load a bitstream                | `echo <file.bit.bin> > /sys/class/fpga_manager/fpga0/firmware` |
 | Show the FPGA state             | `cat /sys/class/fpga_manager/fpga0/state`                      |
 | Read a PL register              | `fpga_reg <address>`                                           |
