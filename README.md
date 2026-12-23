@@ -102,3 +102,78 @@ ssh root@192.168.2.1
 
 The host keys change at each boot. See `docs/Yocto_overview.md` section 14.5
 for an `~/.ssh/config` entry that stops the warning.
+
+## Personalities
+
+A personality is an `.ipk` package with ordered scripts, a bitstream, and a
+Zephyr ELF. `examples/personality-pluto-demo` is an example. See
+`docs/Yocto_overview.md` section 9.
+
+The root filesystem is in RAM. A reboot removes the installed personalities.
+
+## Manual commands
+
+Run the host commands from the workspace root, unless the table gives a
+different directory. Run the Pluto commands as `root` on the Pluto.
+
+### Build (host)
+
+| Task                                         | Command                                                                                           |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| Start the build environment (each new shell) | `. init_build.sh`                                                                                 |
+| Build the initramfs                          | `bitbake core-image-minimal`                                                                      |
+| Build the FIT image                          | `bitbake pluto-fit`                                                                               |
+| Build a Zephyr application (its directory)   | `make BOARD=pluto_cpu1 PRISTINE=y build`                                                          |
+| Convert a bitstream to `.bit.bin`            | `python3 meta-pluto-platform/recipes-bsp/pluto-bitstream/files/bit2bin.py <in.bit> <out.bit.bin>` |
+| Make the example personality                 | `make -C examples/personality-pluto-demo`                                                         |
+| Make a personality package                   | `scripts/pluto-personality-pack <input-dir> <output-dir>`                                         |
+
+### Boot and connect (host)
+
+The FIT image does not contain the AMP device tree. CPU1 and the
+personalities that use it need the JTAG RAM boot with `--dtb`.
+
+| Task                                        | Command                                                                                                     |
+| ------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| Boot from RAM with the AMP device tree      | `scripts/jtag/pluto-jtag-boot.sh --dtb=build/deploy/images/pluto/zynq-pluto-sdr-revb-amp.dtb`               |
+| Boot from RAM with the stock device tree    | `scripts/jtag/pluto-jtag-boot.sh`                                                                           |
+| Open the serial console                     | `minicom -D /dev/serial/by-id/usb-Silicon_Labs_CP2104_USB_to_UART_Bridge_Controller_*-if00-port0 -b 115200` |
+| Log in through USB                          | `ssh root@192.168.2.1`                                                                                      |
+| Log in and ignore the changed host key      | `ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@192.168.2.1`                          |
+| Copy a package to the Pluto                 | `scp <file.ipk> root@192.168.2.1:/tmp/`                                                                     |
+| Stop CPU1 when its output fills the console | `ssh root@192.168.2.1 'echo stop > /sys/class/remoteproc/remoteproc0/state'`                                |
+
+### Personalities (Pluto)
+
+| Task                                       | Command                          |
+| ------------------------------------------ | -------------------------------- |
+| Install a personality                      | `opkg install /tmp/<file.ipk>`   |
+| Show the installed packages                | `opkg list-installed`            |
+| Show the installed personalities           | `personality list`               |
+| Start or restart a personality             | `personality start <name>`       |
+| Restart the active personality             | `personality restart`            |
+| Stop the active personality                | `personality stop`               |
+| Show the personality, FPGA, and CPU1 state | `personality status`             |
+| Stop and remove a personality              | `opkg remove personality-<name>` |
+
+### CPU1, FPGA, and registers (Pluto)
+
+`personality` does the CPU1 and FPGA steps. Use these commands only for
+tests without a personality. File names are relative to `/lib/firmware`.
+
+| Task                            | Command                                                        |
+| ------------------------------- | -------------------------------------------------------------- |
+| Select the CPU1 program         | `echo <file.elf> > /sys/class/remoteproc/remoteproc0/firmware` |
+| Start CPU1                      | `echo start > /sys/class/remoteproc/remoteproc0/state`         |
+| Stop CPU1                       | `echo stop > /sys/class/remoteproc/remoteproc0/state`          |
+| Show the CPU1 state             | `cat /sys/class/remoteproc/remoteproc0/state`                  |
+| Load a bitstream                | `echo <file.bit.bin> > /sys/class/fpga_manager/fpga0/firmware` |
+| Show the FPGA state             | `cat /sys/class/fpga_manager/fpga0/state`                      |
+| Read a PL register              | `fpga_reg <address>`                                           |
+| Write a PL register             | `fpga_reg <address> <value>`                                   |
+| Remove a device from its driver | `echo <device> > /sys/bus/<bus>/drivers/<driver>/unbind`       |
+| Attach a device to its driver   | `echo <device> > /sys/bus/<bus>/drivers/<driver>/bind`         |
+
+Before you load a bitstream without the ADI cores, unbind the ADI PL
+drivers. `examples/personality-pluto-demo/scripts/10_adi_unbind.sh` gives the
+devices.

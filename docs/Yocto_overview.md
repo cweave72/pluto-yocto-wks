@@ -62,8 +62,8 @@ This document has three functions:
   - [9.3 Manifest: `personality.conf`](#93-manifest-personalityconf)
   - [9.4 Package format](#94-package-format)
   - [9.5 Host pack script: `pluto-personality-pack`](#95-host-pack-script-pluto-personality-pack)
-  - [9.6 Target tool: `pluto-personality`](#96-target-tool-pluto-personality)
-  - [9.7 Load and unload sequences](#97-load-and-unload-sequences)
+  - [9.6 Target tool: `personality`](#96-target-tool-personality)
+  - [9.7 Start and stop sequences](#97-start-and-stop-sequences)
   - [9.8 Storage](#98-storage)
   - [9.9 Platform contract](#99-platform-contract)
   - [9.10 Limits](#910-limits)
@@ -119,10 +119,11 @@ This document has three functions:
 - Linux runs on Zynq CPU0.
 - Zephyr runs on Zynq CPU1.
 - Linux loads FPGA personalities at runtime. A personality contains:
-  - one FPGA bitstream
+  - ordered start and stop scripts
+  - one manifest
+  - one FPGA bitstream (optional)
   - one Zephyr ELF (optional)
   - one Linux device tree overlay (optional)
-  - one manifest
 - Projects deliver personalities as `.ipk` packages. Linux installs them into
   the RAM root filesystem. A flash partition can store them through a reboot.
 - This workspace is the platform for many projects. It supplies the personality
@@ -267,8 +268,8 @@ stock u-boot does not change (section 9.8.2).
 6. u-boot selects the device tree for the hardware revision.
 7. u-boot starts the kernel with the initramfs.
 8. The kernel mounts the initramfs as the root filesystem (`ramfs`).
-9. `pluto-personality-restore` installs the stored personality packages.
-10. `pluto-personality-restore` loads the default personality, if one is set.
+9. Planned: `personality-restore` installs the stored personality packages.
+10. Planned: `personality-restore` starts the default personality, if one is set.
 
 Phases 1 to 3 change steps 4 to 10 only. Steps 1 to 3 use the stock files.
 
@@ -380,6 +381,8 @@ pluto-yocto-wks/
     flash-frm.sh            writes firmware to QSPI through DFU
     pluto-personality-pack  makes a personality .ipk (projects use it)
     jtag/                   xsdb TCL and OpenOCD configuration for the HS3
+  examples/
+    personality-pluto-demo/ example personality package
   build/                    generated, not in git
 ```
 
@@ -677,7 +680,8 @@ meta-pluto-platform/
     packagegroups/                packagegroup-pluto-platform: base packages of all images
     init-ifupdown/                /etc/network/interfaces (usb0 = 192.168.2.1)
     busybox/                      pluto.cfg: extra applets (base64 for the kitty ssh kitten, devmem)
-    pluto-personality/            target tool, boot script, runtime package
+  recipes-support/
+    personality/                  personality-runtime: personality tool and script functions
 ```
 
 The `recipes-<category>/<name>/` structure is a convention. `layer.conf`
@@ -1064,14 +1068,16 @@ wait for `do_deploy` or `do_image_complete`. Use `[depends]` for these tasks.
 
 Planned settings. Put each setting in the file that its scope needs (section 6.8):
 
-| Variable                            | Value                                  | Function                                                            |
-| ----------------------------------- | -------------------------------------- | ------------------------------------------------------------------- |
-| `IMAGE_FSTYPES`                     | `cpio.gz`                              | Writes the root filesystem as a compressed `cpio` archive.          |
-| `INITRAMFS_IMAGE_BUNDLE`            | `0`                                    | Keeps the initramfs out of the kernel file. The FIT image holds it. |
-| `IMAGE_FEATURES:append`             | `" package-management"`                | Installs `opkg` and its package database.                           |
-| `IMAGE_INSTALL:append`              | `" pluto-personality pluto-bitstream"` | Adds the personality tool and the default bitstream file.           |
-| `IMAGE_INSTALL:append`              | `" kernel-module-zynq-remoteproc"`     | Adds the remoteproc module (phase 3).                               |
-| `ROOTFS_POSTPROCESS_COMMAND:append` | `" pluto_preinstall_ipks"`             | Installs `PLUTO_PREINSTALL_IPKS` (section 9.8.3).                   |
+| Variable                            | Value                              | Function                                                            |
+| ----------------------------------- | ---------------------------------- | ------------------------------------------------------------------- |
+| `IMAGE_FSTYPES`                     | `cpio.gz`                          | Writes the root filesystem as a compressed `cpio` archive.          |
+| `INITRAMFS_IMAGE_BUNDLE`            | `0`                                | Keeps the initramfs out of the kernel file. The FIT image holds it. |
+| `IMAGE_INSTALL:append`              | `" kernel-module-zynq-remoteproc"` | Adds the remoteproc module (phase 3).                               |
+| `ROOTFS_POSTPROCESS_COMMAND:append` | `" pluto_preinstall_ipks"`         | Installs `PLUTO_PREINSTALL_IPKS` (section 9.8.3).                   |
+
+`conf/distro/pluto.conf` adds `package-management` to `EXTRA_IMAGE_FEATURES`.
+The feature installs `opkg` and its package database.
+`packagegroup-pluto-platform` adds `personality-runtime` and `pluto-bitstream`.
 
 The FIT image must not exceed 14 MB, the size of the platform `qspi-linux`
 partition (section 9.8.2).
@@ -1084,10 +1090,10 @@ The `pluto-bitstream` recipe supplies the platform default bitstream. The
 from `pluto-jtag-bootstrap` (section 7.7). The recipe puts the bitstream in
 two locations:
 
-| Location                              | Use                                           |
-| ------------------------------------- | --------------------------------------------- |
-| FIT image (`fpga@1`)                  | u-boot loads it at boot.                      |
-| `/lib/firmware/pluto-default.bit.bin` | The unload sequence loads it (section 9.7.2). |
+| Location                              | Use                                         |
+| ------------------------------------- | ------------------------------------------- |
+| FIT image (`fpga@1`)                  | u-boot loads it at boot.                    |
+| `/lib/firmware/pluto-default.bit.bin` | `fpga_load_default` loads it (section 9.2). |
 
 The default bitstream must agree with the AXI peripherals in the Linux base
 device tree. It must contain the platform contract items, for example the IPI
@@ -1282,158 +1288,213 @@ between Linux and Zephyr, for the Zephyr network stack.
 The platform supplies the personality infrastructure. The platform does not
 know the function of a personality.
 
-| Item              | Platform (this workspace)                                         | Project                                      |
-| ----------------- | ----------------------------------------------------------------- | -------------------------------------------- |
-| Bitstream         | Loads and unloads it.                                             | Makes it in the project HDL flow.            |
-| Zephyr ELF        | Starts and stops CPU1 with it.                                    | Makes it with the `west` build.              |
-| Linux overlay     | Applies and removes it.                                           | Makes it, if Linux uses a PL peripheral.     |
-| Manifest          | Reads it. Checks the contract version.                            | Writes it.                                   |
-| Package (`.ipk`)  | Supplies the pack script. Installs, removes, and stores packages. | Runs the pack script. Publishes the package. |
-| Platform contract | Defines it. Publishes a version.                                  | Obeys it.                                    |
+| Item              | Platform (this workspace)                                      | Project                                      |
+| ----------------- | -------------------------------------------------------------- | -------------------------------------------- |
+| Bitstream         | Supplies the script functions. Supplies the default bitstream. | Makes it in the project HDL flow.            |
+| Zephyr ELF        | Supplies the script functions.                                 | Makes it with the `west` build.              |
+| Linux overlay     | Supplies the script functions.                                 | Makes it, if Linux uses a PL peripheral.     |
+| Manifest          | Reads it.                                                      | Writes it.                                   |
+| Scripts           | Runs them in name order (`personality`).                       | Writes them.                                 |
+| Package (`.ipk`)  | Supplies the pack script and `opkg`.                           | Runs the pack script. Publishes the package. |
+| Platform contract | Defines it. Publishes a version.                               | Obeys it.                                    |
 
 A project does not need a Yocto layer. A project needs a Yocto layer only to
 add Linux software, for example Linux applications or Linux drivers.
 
 ### 9.2 Personality contents
 
-| File               | Required | Source                                                            | Content                                                                                                                                               |
-| ------------------ | -------- | ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `personality.conf` | Yes      | Project                                                           | Manifest (section 9.3).                                                                                                                               |
-| `<name>.bit.bin`   | Yes      | Project HDL flow. Vivado `bootgen` converts `.bit` to `.bit.bin`. | Bitstream.                                                                                                                                            |
-| `zephyr.elf`       | No       | Zephyr `west` build                                               | CPU1 program. It contains the compiled Zephyr hardware description. There is no separate Zephyr device tree file. Without an ELF, CPU1 stays stopped. |
-| `<name>.dtbo`      | No       | Project HDL flow                                                  | Linux device tree overlay. Supply it only if Linux uses a PL peripheral or the PL clock rates change.                                                 |
+A personality has ordered scripts and firmware files. The scripts define the
+start sequence and the stop sequence.
 
-The package installs the files to `/lib/firmware/personalities/<name>/`. The
-FPGA manager and remoteproc read firmware paths relative to `/lib/firmware`.
+| Target path                                  | Required | Content                                                          |
+| -------------------------------------------- | -------- | ---------------------------------------------------------------- |
+| `/opt/personalities/<name>/personality.conf` | Yes      | Name, version, contract version, description (section 9.3).      |
+| `/opt/personalities/<name>/NN_<word>.sh`     | Yes      | Ordered scripts. A personality has one script or more.           |
+| `/lib/firmware/<name>/fpga.bin`              | No       | Bitstream. `bit2bin.py` converts the `.bit` file.                |
+| `/lib/firmware/<name>/zephyr.elf`            | No       | CPU1 program. It contains the compiled Zephyr device tree.       |
+| `/lib/firmware/<name>/<overlay>.dtbo`        | No       | Linux device tree overlay. The kernel needs `CONFIG_OF_OVERLAY`. |
+
+The FPGA manager and remoteproc read firmware paths relative to
+`/lib/firmware`.
+
+#### Script rules
+
+- The name has the form `NN_<word>.sh`. `NN` is two digits. The tool ignores other files.
+- The tool gives each script one argument: `start` or `stop`.
+- `start` runs the scripts in ascending name order. `stop` runs them in descending name order.
+- A script returns 0 on success. Any other value is an error.
+- `stop` must accept a partially complete `start` of the same script.
+
+The tool sets these variables for each script:
+
+| Variable             | Value                       |
+| -------------------- | --------------------------- |
+| `PERSONALITY_NAME`   | `<name>`                    |
+| `PERSONALITY_DIR`    | `/opt/personalities/<name>` |
+| `PERSONALITY_FW`     | `<name>`                    |
+| `PERSONALITY_FW_DIR` | `/lib/firmware/<name>`      |
+
+Example, `20_load_fpga.sh`:
+
+```
+. /usr/lib/personality/functions.sh
+
+case $1 in
+    start) fpga_load "$PERSONALITY_FW/fpga.bin" ;;
+    stop)  fpga_load_default ;;
+esac
+```
+
+#### Script functions
+
+`/usr/lib/personality/functions.sh` supplies these functions. File names are
+relative to `/lib/firmware`.
+
+| Function                             | Operation                                                    |
+| ------------------------------------ | ------------------------------------------------------------ |
+| `fpga_load <file>`                   | Loads a bitstream. Makes sure that the state is `operating`. |
+| `fpga_load_default`                  | Loads `pluto-default.bit.bin`.                               |
+| `cpu1_start <file>`                  | Stops CPU1 if it runs. Then starts CPU1 with the ELF.        |
+| `cpu1_stop`                          | Stops CPU1 if it runs.                                       |
+| `drv_unbind <bus> <driver> <device>` | Removes a device from its driver.                            |
+| `drv_bind <bus> <driver> <device>`   | Attaches a device to its driver.                             |
+| `overlay_apply <file>`               | Applies an overlay through configfs. Not tested on hardware. |
+| `overlay_remove`                     | Removes the overlay. Not tested on hardware.                 |
+| `log <message>`                      | Writes a message to stderr and syslog.                       |
 
 ### 9.3 Manifest: `personality.conf`
 
 ```
-PERSONALITY_NAME="example"
-PERSONALITY_VERSION="1.2.0"
-PLATFORM_CONTRACT="1.0"
-BITSTREAM="example.bit.bin"
-ZEPHYR_ELF="zephyr.elf"
-OVERLAY=""
-RF_OWNER="zephyr"
+NAME="pluto-demo"
+VERSION="0.1.0"
+CONTRACT="1.0"
+DESCRIPTION="pluto_demo PL design with pluto_hello_fpga on CPU1"
 ```
 
-| Field                 | Required | Value                                                                            |
-| --------------------- | -------- | -------------------------------------------------------------------------------- |
-| `PERSONALITY_NAME`    | Yes      | Lowercase letters, digits, and `-`. Must agree with the directory name.          |
-| `PERSONALITY_VERSION` | Yes      | Version of the personality, for example `1.2.0`.                                 |
-| `PLATFORM_CONTRACT`   | Yes      | Contract version that the personality obeys, `MAJOR.MINOR` (section 9.9).        |
-| `BITSTREAM`           | Yes      | Bitstream file name.                                                             |
-| `ZEPHYR_ELF`          | No       | Zephyr ELF file name. Empty: CPU1 stays stopped.                                 |
-| `OVERLAY`             | No       | Linux overlay file name. Empty: the tool loads the bitstream without an overlay. |
-| `RF_OWNER`            | Yes      | `linux`, `zephyr`, or `none` (section 10).                                       |
+| Field         | Value                                                                     |
+| ------------- | ------------------------------------------------------------------------- |
+| `NAME`        | Lowercase letters, digits, and `-`. Do not use `runtime`.                 |
+| `VERSION`     | Version of the personality.                                               |
+| `CONTRACT`    | Contract version that the personality obeys, `MAJOR.MINOR` (section 9.9). |
+| `DESCRIPTION` | One line.                                                                 |
 
-The target tool reads each line as a `KEY="value"` pair. It does not execute
-the file.
-
-The platform uses `RF_OWNER` only for checks. For example, the tool refuses
-`RF_OWNER="linux"` without an overlay.
+All fields are necessary. The pack script uses them for the package. The
+target tool reads them only for `list` and `status`. The tools do not
+execute the file.
 
 ### 9.4 Package format
 
 File name: `personality-<name>_<version>_all.ipk`
 
-| Member           | Content                                                                 |
-| ---------------- | ----------------------------------------------------------------------- |
-| `debian-binary`  | The text `2.0`.                                                         |
-| `control.tar.gz` | `control` file and the `prerm` script.                                  |
-| `data.tar.gz`    | `./lib/firmware/personalities/<name>/` with the files from section 9.2. |
+| Member           | Content                                                     |
+| ---------------- | ----------------------------------------------------------- |
+| `debian-binary`  | The text `2.0`.                                             |
+| `control.tar.gz` | `control` file and the `prerm` script.                      |
+| `data.tar.gz`    | `./opt/personalities/<name>/` and `./lib/firmware/<name>/`. |
 
 The `.ipk` file is an `ar` archive of these three members, in this sequence.
 
-`control` file:
+Important fields of the `control` file:
 
 ```
 Package: personality-<name>
-Version: <PERSONALITY_VERSION>
+Version: <VERSION>
 Architecture: all
-Depends: pluto-personality-runtime (>= <MAJOR.MINOR>), pluto-personality-runtime (<< <MAJOR+1>.0)
-Maintainer: <project contact>
-Description: <one line>
+Depends: personality-runtime (>= <MAJOR.MINOR>), personality-runtime (<< <MAJOR+1>.0)
 ```
 
 | Field               | Function                                                                     |
 | ------------------- | ---------------------------------------------------------------------------- |
-| `Architecture: all` | The package contains data only. `opkg` installs it on any architecture.      |
+| `Architecture: all` | `opkg` installs the package on any architecture.                             |
 | `Depends`           | `opkg` refuses the package if the platform contract version is out of range. |
 
-`prerm` script: if the personality is active, it runs `pluto-personality unload`.
+`prerm` script: if the personality is active, it runs `personality stop`.
+Thus `opkg remove` stops the personality before it removes the files.
 
 ### 9.5 Host pack script: `pluto-personality-pack`
 
-The platform supplies `scripts/pluto-personality-pack`. The script needs only
-`ar`, `tar`, and `gzip` on the host. It does not need Yocto.
+The script needs only `ar`, `tar`, and `gzip` on the host. It does not need
+Yocto.
 
 ```
-pluto-personality-pack --dir <input-dir> --out <output-dir>
+scripts/pluto-personality-pack <input-dir> <output-dir>
 ```
 
-`<input-dir>` contains `personality.conf` and the files that it names.
+Input directory:
 
-The script does these checks before it writes the package:
+```
+personality.conf
+scripts/NN_<word>.sh
+firmware/              all files go to /lib/firmware/<name>/
+```
 
-- All required manifest fields have values.
-- All named files exist.
-- `PLATFORM_CONTRACT` has the format `MAJOR.MINOR`.
-- `RF_OWNER="linux"` has an `OVERLAY`.
+The script stops if a manifest field is incorrect, a script name is
+incorrect, or a script has a syntax error.
 
 Project procedure:
 
 1. Build the bitstream in the project HDL flow.
-2. Convert the bitstream: `bootgen -image <file>.bif -arch zynq -process_bitstream bin`.
+2. Convert the bitstream: `python3 bit2bin.py <file>.bit fpga.bin` (`meta-pluto-platform/recipes-bsp/pluto-bitstream/files`).
 3. Build `zephyr.elf` with `west build`.
-4. Write `personality.conf`.
+4. Put the files in the input directory.
 5. Run `pluto-personality-pack`.
-6. Publish the `.ipk` file.
 
-The `.bif` file for step 2 contains `all: { <name>.bit }`.
+`examples/personality-pluto-demo` is a complete example. Its `Makefile` does
+steps 2, 4, and 5.
 
-### 9.6 Target tool: `pluto-personality`
+### 9.6 Target tool: `personality`
 
-| Command                                            | Operation                                                                                |
-| -------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| `pluto-personality install [--persist] <file.ipk>` | Runs `opkg install`. With `--persist`, also copies the package to flash (section 9.8.2). |
-| `pluto-personality remove <name>`                  | Unloads the personality if it is active. Runs `opkg remove personality-<name>`.          |
-| `pluto-personality unpersist <name>`               | Removes the stored package from flash.                                                   |
-| `pluto-personality default <name>`                 | Sets the personality that loads at boot. `none` clears it.                               |
-| `pluto-personality list`                           | Shows installed, stored, active, and default personalities.                              |
-| `pluto-personality load <name>`                    | Runs the load sequence (section 9.7.1).                                                  |
-| `pluto-personality unload`                         | Runs the unload sequence (section 9.7.2).                                                |
-| `pluto-personality status`                         | Shows the active personality, the remoteproc state, and the overlay state.               |
+| Command                          | Operation                                                         |
+| -------------------------------- | ----------------------------------------------------------------- |
+| `opkg install <file.ipk>`        | Installs a personality. Does not start it.                        |
+| `opkg remove personality-<name>` | Stops the personality if it is active. Removes it.                |
+| `personality start <name>`       | Stops the active personality. Then starts `<name>`.               |
+| `personality stop`               | Stops the active personality.                                     |
+| `personality restart`            | Stops and starts the active personality.                          |
+| `personality status`             | Shows the active personality, the FPGA state, and the CPU1 state. |
+| `personality list`               | Shows the installed personalities. `*` identifies the active one. |
 
-The `pluto-personality` recipe in `meta-pluto-platform` supplies the tool, the boot
-script, and the `pluto-personality-runtime` package.
+The `personality-runtime` recipe in `meta-pluto-platform` supplies the tool
+and `functions.sh`. `packagegroup-pluto-platform` adds it to all images.
+The `package-management` image feature adds `opkg` and the package database.
+Without the database, `opkg` cannot find `personality-runtime`.
 
-### 9.7 Load and unload sequences
+### 9.7 Start and stop sequences
 
-#### 9.7.1 Load
+#### 9.7.1 Start
 
-1. Read `personality.conf`. Stop if the contract major version is different from the platform.
-2. Run the unload sequence if a personality is active.
-3. If `OVERLAY` has a value, apply the overlay through configfs. The overlay loads the bitstream.
-4. If `OVERLAY` is empty, write `personalities/<name>/<BITSTREAM>` to `/sys/class/fpga_manager/fpga0/firmware`.
-5. If `ZEPHYR_ELF` has a value, write `personalities/<name>/<ZEPHYR_ELF>` to `/sys/class/remoteproc/remoteproc0/firmware`.
-6. If `ZEPHYR_ELF` has a value, write `start` to `/sys/class/remoteproc/remoteproc0/state`.
-7. Write the name to `/run/pluto-personality/active`.
+1. Get the lock `/run/personality/lock`. Stop with an error if a different command has it.
+2. If a personality is active, do the stop sequence.
+3. Run each script with `start`, in ascending order.
+4. Write the name to `/run/personality/active`.
 
-Overlay procedure for step 3:
+If a script fails, the tool goes back:
 
-```
-mkdir /sys/kernel/config/device-tree/overlays/<name>
-echo -n personalities/<name>/<OVERLAY> > /sys/kernel/config/device-tree/overlays/<name>/path
-```
+1. It runs `stop` for the failed script and all scripts before it, in descending order.
+2. It returns 1. No personality is active.
 
-#### 9.7.2 Unload
+#### 9.7.2 Stop
 
-1. If CPU1 runs, write `stop` to `/sys/class/remoteproc/remoteproc0/state`.
-2. If an overlay is active, remove its configfs directory. Linux removes the overlay devices and unbinds their drivers.
-3. Write `pluto-default.bit.bin` to `/sys/class/fpga_manager/fpga0/firmware`. The PL goes to the platform default state.
-4. Remove `/run/pluto-personality/active`.
+1. Run each script with `stop`, in descending order. If a script fails, continue with the next script.
+2. Remove `/run/personality/active`.
+
+The tool returns 1 if a script failed.
+
+#### 9.7.3 Example: `pluto-demo`
+
+| Script             | `start`                                 | `stop`                                   |
+| ------------------ | --------------------------------------- | ---------------------------------------- |
+| `10_adi_unbind.sh` | Unbinds the 6 ADI PL devices.           | Binds them again.                        |
+| `20_load_fpga.sh`  | Stops CPU1. Loads `fpga.bin`.           | Stops CPU1. Loads the default bitstream. |
+| `30_start_cpu1.sh` | Starts `zephyr.elf` on CPU1.            | Stops CPU1.                              |
+
+The base device tree still has the ADI PL nodes (section 8.4). Thus this
+personality must unbind the ADI drivers before it loads its bitstream.
+
+A driver probe reads the ADI cores. If the default bitstream is not in the
+PL, the read can cause an external abort in the kernel. `20_load_fpga.sh`
+makes the file `/run/personality/pluto-demo.pl` while its bitstream is in the
+PL. If the file exists, `10_adi_unbind.sh` does not bind the drivers.
 
 ### 9.8 Storage
 
@@ -1441,9 +1502,12 @@ echo -n personalities/<name>/<OVERLAY> > /sys/kernel/config/device-tree/overlays
 
 The stock u-boot starts the kernel with `rootfstype=ramfs root=/dev/ram0 rw`.
 The root filesystem is in RAM and is writable. `opkg install` writes the
-personality files to RAM. A power cycle removes them.
+personality files and the `opkg` database to RAM. A reboot removes all
+installed personalities. This is the current state.
 
-#### 9.8.2 Flash persistence
+#### 9.8.2 Flash persistence (planned)
+
+This section is a design. The platform does not contain it yet.
 
 The platform Linux device tree divides the stock `qspi-linux` partition into
 two partitions (section 3.1):
@@ -1474,18 +1538,19 @@ u-boot reads the full 30 MB. This is slower but safe.
 `qspi-persist` stores packages, not installed files. This decreases flash
 writes. The `opkg` database in RAM always agrees with the installed files.
 
-Boot script `pluto-personality-restore`:
+Boot script `personality-restore`:
 
 1. Mount `qspi-persist` at `/persist`.
 2. Run `opkg install` for each package in `/persist/personalities/`.
-3. If `/persist/default` has a name, run `pluto-personality load <name>`.
+3. If `/persist/default` has a name, run `personality start <name>`.
 
 Capacity: an XC7Z010 bitstream is approximately 2 MB. Vivado bitstream
 compression and package compression make it smaller. 16 MB holds several
 personalities.
 
 Flash wear: QSPI NOR flash has a limited number of erase cycles per sector.
-Only `install --persist`, `unpersist`, and `default` write to `qspi-persist`.
+Write to `qspi-persist` only to store a package, remove a stored package, or
+set the default personality.
 
 Do these checks on hardware before you use `qspi-persist`:
 
@@ -1498,7 +1563,7 @@ overwrites `qspi-persist`. The `pluto-fit` recipe stops the build at 14 MB.
 As an added safety, change the `firmware.dfu` size in the u-boot variable
 `dfu_sf_info` to `0xE00000`.
 
-#### 9.8.3 Preinstall at build time (optional)
+#### 9.8.3 Preinstall at build time (planned)
 
 A release image can contain personalities. Set the package paths in
 `local.conf`:
@@ -1529,18 +1594,18 @@ and each Zephyr board must obey. The platform publishes it in
 
 Contract versions use `MAJOR.MINOR`:
 
-| Change              | Version change | Effect on installed personalities         |
-| ------------------- | -------------- | ----------------------------------------- |
-| Compatible addition | `MINOR` + 1    | They continue to operate.                 |
-| Incompatible change | `MAJOR` + 1    | `opkg` and the load sequence refuse them. |
+| Change              | Version change | Effect on installed personalities |
+| ------------------- | -------------- | --------------------------------- |
+| Compatible addition | `MINOR` + 1    | They continue to operate.         |
+| Incompatible change | `MAJOR` + 1    | `opkg` refuses them.              |
 
-The `pluto-personality-runtime` package version is the contract version.
+The `personality-runtime` package version is the contract version.
 
 ### 9.10 Limits
 
 - Only one personality is active at a time.
 - The FSBL sets the PL clock rates at boot. A bitstream load does not change them. A personality that needs other rates must supply an overlay that sets `assigned-clock-rates`.
-- A personality with `RF_OWNER="linux"` must use an overlay. Overlay removal unbinds the Linux AD9363 drivers.
+- A Linux RF personality must use an overlay when the base device tree has no ADI PL nodes. Overlay removal unbinds the Linux AD9363 drivers.
 - Installed personalities use RAM. The Zephyr carve-out also uses RAM.
 
 ## 10. AD9363 ownership
@@ -1686,13 +1751,13 @@ identifies Rev.A before the XADC read.
 
 ## 12. Phases
 
-| Phase                    | Work                                                                                                                                       | Exit criterion                                                                                                                                              |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| P0 Workspace             | Submodules, `init_build.sh`, `.gitignore`, `meta-pluto-platform` skeleton, templates                                                       | `bitbake-layers show-layers` lists all layers. `bitbake -p` parses without errors.                                                                          |
-| P1 Linux                 | Machine, distro, kernel, device tree, initramfs, FIT                                                                                       | DFU RAM boot gives a login prompt on `ttyPS0`. QSPI boot from `pluto.frm` gives a login prompt.                                                             |
-| P2 Personalities         | Platform default bitstream, `pluto-personality` tool and boot script, `pluto-personality-pack`, `qspi-persist`, platform contract document | A package made outside Yocto installs, loads, and unloads. A stored package loads after a power cycle. A DFU firmware write does not change `qspi-persist`. |
-| P3 AMP                   | `zynq-remoteproc` module, Zephyr `pluto_cpu1` board, RPMsg                                                                                 | Zephyr starts on CPU1. Stop and restart operate correctly. RPMsg sends messages in both directions.                                                         |
-| P4 Boot chain (optional) | FSBL or u-boot SPL from project HDL `ps7_init`, `boot.bin`, `meta-arm`, `meta-xilinx-core`                                                 | JTAG recovery operates. QSPI boot operates with the new `boot.bin`.                                                                                         |
+| Phase                    | Work                                                                                                                                 | Exit criterion                                                                                                                                              |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| P0 Workspace             | Submodules, `init_build.sh`, `.gitignore`, `meta-pluto-platform` skeleton, templates                                                 | `bitbake-layers show-layers` lists all layers. `bitbake -p` parses without errors.                                                                          |
+| P1 Linux                 | Machine, distro, kernel, device tree, initramfs, FIT                                                                                 | DFU RAM boot gives a login prompt on `ttyPS0`. QSPI boot from `pluto.frm` gives a login prompt.                                                             |
+| P2 Personalities         | Platform default bitstream, `personality` tool and boot script, `pluto-personality-pack`, `qspi-persist`, platform contract document | A package made outside Yocto installs, starts, and stops. A stored package starts after a power cycle. A DFU firmware write does not change `qspi-persist`. |
+| P3 AMP                   | `zynq-remoteproc` module, Zephyr `pluto_cpu1` board, RPMsg                                                                           | Zephyr starts on CPU1. Stop and restart operate correctly. RPMsg sends messages in both directions.                                                         |
+| P4 Boot chain (optional) | FSBL or u-boot SPL from project HDL `ps7_init`, `boot.bin`, `meta-arm`, `meta-xilinx-core`                                           | JTAG recovery operates. QSPI boot operates with the new `boot.bin`.                                                                                         |
 
 During P1, use any bitstream that agrees with the device tree. Replace it with
 the project HDL default bitstream in P2.
@@ -1710,13 +1775,13 @@ the project HDL default bitstream in P2.
 | The FIT image exceeds 14 MB and overwrites `qspi-persist`.                                                | `pluto-fit` stops the build at 14 MB. Limit `firmware.dfu` to 14 MB in the u-boot environment.                                         |
 | A DFU firmware write erases `qspi-persist`.                                                               | Do the hardware checks in section 9.8.2 before use.                                                                                    |
 | A project HDL design uses different PS7 settings.                                                         | The platform contract fixes the PS7 settings (section 9.9).                                                                            |
-| A personality obeys a different contract version.                                                         | `opkg` dependencies and the load sequence refuse it.                                                                                   |
+| A personality obeys a different contract version.                                                         | The `opkg` dependencies refuse it.                                                                                                     |
 | An incorrect HS3 adapter cable damages the board.                                                         | Check pinout and VREF before power-up.                                                                                                 |
 | Linux and Zephyr both access `spi0` or the AD9363 control pins.                                           | Apply the ownership rules in section 10.                                                                                               |
 | Zephyr accesses the PS GPIO controller and changes Linux pins.                                            | Zephyr uses project PL peripherals only (section 10.5). Do not enable `xlnx,ps-gpio` in Zephyr.                                        |
 | The bitstream, Linux overlay, and Zephyr device tree do not agree.                                        | Review the three items for each personality (section 8.5).                                                                             |
 | A QSPI write replaces the ADI firmware and its mass-storage update.                                       | Keep the stock u-boot. Use u-boot DFU mode for recovery.                                                                               |
-| The FIT image is 8,622,286 bytes (limit 14,680,064 bytes). The rootfs has no zImage and no X11 libraries. | Check the size after package additions. Remove packages or compress the bitstream data.                                                |
+| The FIT image is 9,752,530 bytes (limit 14,680,064 bytes). The rootfs has no zImage and no X11 libraries. | Check the size after package additions. Remove packages or compress the bitstream data.                                                |
 | CPU1 is not guaranteed on the `XC7Z010-1CLG225C4334` part.                                                | Test CPU1 on each board. Keep a single-core Linux boot.                                                                                |
 
 ## 14. Target procedures
@@ -2408,6 +2473,8 @@ dependencies, for example `core-image-minimal`.
 | `xsdb` then `mrd 0xF800025C`              | Read `BOOT_MODE`. 0 is JTAG boot mode. |
 
 ### 17.6 Remoteproc and FPGA manager
+
+For the personality commands, see section 9.6.
 
 | Command                                                        | Use                                  |
 | -------------------------------------------------------------- | ------------------------------------ |
