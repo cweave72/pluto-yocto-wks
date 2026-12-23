@@ -125,7 +125,7 @@ This document has three functions:
   - one Zephyr ELF (optional)
   - one Linux device tree overlay (optional)
 - Projects deliver personalities as `.ipk` packages. Linux installs them into
-  the RAM root filesystem. A flash partition can store them through a reboot.
+  the RAM root filesystem. A flash partition stores them through a reboot.
 - This workspace is the platform for many projects. It supplies the personality
   infrastructure. It does not know the function of a personality.
 
@@ -268,8 +268,8 @@ stock u-boot does not change (section 9.8.2).
 6. u-boot selects the device tree for the hardware revision.
 7. u-boot starts the kernel with the initramfs.
 8. The kernel mounts the initramfs as the root filesystem (`ramfs`).
-9. Planned: `personality-restore` installs the stored personality packages.
-10. Planned: `personality-restore` starts the default personality, if one is set.
+9. `/etc/init.d/personality` installs the stored personality packages.
+10. `/etc/init.d/personality` starts the default personality, if one is set.
 
 Phases 1 to 3 change steps 4 to 10 only. Steps 1 to 3 use the stock files.
 
@@ -655,8 +655,7 @@ meta-pluto-platform/
       linux-pluto_6.12.bb
       files/amp.cfg               CONFIG_REMOTEPROC=y
       files/fpga-overlay.cfg
-      files/persist.cfg
-      files/zynq-pluto-sdr-revb-amp.dts   Rev.B + CPU1 memory + remoteproc node
+      files/zynq-pluto-sdr-revb-amp.dts   Rev.B + CPU1 memory + remoteproc node + qspi-persist
     zynq-remoteproc/
       zynq-remoteproc.bb          inherit module
       README.md                   origin, port changes, binding
@@ -676,9 +675,9 @@ meta-pluto-platform/
   recipes-core/
     packagegroups/                packagegroup-pluto-platform: base packages of all images
     init-ifupdown/                /etc/network/interfaces (usb0 = 192.168.2.1)
-    busybox/                      pluto.cfg: extra applets (base64 for the kitty ssh kitten, devmem)
+    busybox/                      pluto.cfg: extra applets (base64 for the kitty ssh kitten, devmem, flash_eraseall)
   recipes-support/
-    personality/                  personality-runtime: personality tool and script functions
+    personality/                  personality-runtime: personality tool, boot script, and script functions
 ```
 
 The `recipes-<category>/<name>/` structure is a convention. `layer.conf`
@@ -774,12 +773,12 @@ Busybox init start sequence:
 
 File: `meta-pluto-platform/recipes-kernel/linux/linux-pluto_6.12.bb`
 
-| Item               | Value                                                      |
-| ------------------ | ---------------------------------------------------------- |
-| Repository         | `https://github.com/analogdevicesinc/linux.git`            |
-| Branch             | `xlnx/release/v6.12.y-2026r1`                              |
-| Base configuration | `KBUILD_DEFCONFIG = "zynq_pluto_defconfig"`                |
-| Fragments          | `amp.cfg` (now), `fpga-overlay.cfg`, `persist.cfg` (later) |
+| Item               | Value                                           |
+| ------------------ | ----------------------------------------------- |
+| Repository         | `https://github.com/analogdevicesinc/linux.git` |
+| Branch             | `xlnx/release/v6.12.y-2026r1`                   |
+| Base configuration | `KBUILD_DEFCONFIG = "zynq_pluto_defconfig"`     |
+| Fragments          | `amp.cfg` (now), `fpga-overlay.cfg` (later)     |
 
 The ADI kernel supplies these items:
 
@@ -833,8 +832,8 @@ The recipe also installs the project device tree `zynq-pluto-sdr-revb-amp.dts`.
 A `do_configure:prepend` function copies it into `arch/arm/boot/dts/xilinx/`.
 `KERNEL_DEVICETREE` in `conf/machine/pluto.conf` adds `xilinx/zynq-pluto-sdr-revb-amp.dtb`.
 
-The `amp.cfg` fragment sets `CONFIG_REMOTEPROC=y`. The fragments
-`fpga-overlay.cfg` and `persist.cfg` come in phase P2.
+The `amp.cfg` fragment sets `CONFIG_REMOTEPROC=y`. The fragment
+`fpga-overlay.cfg` comes in phase P2.
 
 ### 6.6 Kernel configuration procedure
 
@@ -992,7 +991,7 @@ stock format.
 | ---------------- | ---------------------------------- | ---------------------------------------------------------------------------- |
 | root             | —                                  | `magic = "ITB PlutoSDR (ADALM-PLUTO)"`                                       |
 | `fdt@1`          | `zynq-pluto-sdr.dtb`               | `type = "flat_dt"`                                                           |
-| `fdt@2`          | `zynq-pluto-sdr-revb.dtb`          | `type = "flat_dt"`                                                           |
+| `fdt@2`          | `zynq-pluto-sdr-revb-amp.dtb`      | `type = "flat_dt"`                                                           |
 | `fdt@3`          | `zynq-pluto-sdr-revc.dtb`          | `type = "flat_dt"`                                                           |
 | `fpga@1`         | `system_top.bit`                   | `type = "fpga"`, `compatible = "u-boot,zynq-fpga-enc"`, `load = <0xF000000>` |
 | `linux_kernel@1` | `zImage`                           | `load = <0x8000>`, `entry = <0x8000>`                                        |
@@ -1000,6 +999,10 @@ stock format.
 
 Keep all `config@N` entries from `pluto.its`. The stock u-boot selects a
 configuration from the hardware revision.
+
+`PLUTO_FIT_DTBS` in `pluto-fit.bb` gives the three device trees. Rev.B uses
+the AMP device tree (section 8.4). Rev.A and Rev.C use the stock device
+trees. They have no CPU1 support and no `qspi-persist` partition.
 
 ### 7.2 Device tree post-processing
 
@@ -1164,18 +1167,12 @@ CONFIG_OF_FPGA_REGION=y
 CONFIG_FPGA_BRIDGE=y
 ```
 
-`persist.cfg`:
-
-```
-CONFIG_MTD=y
-CONFIG_JFFS2_FS=y
-```
-
 `zynq_pluto_defconfig` does not set `CONFIG_REMOTEPROC`, `CONFIG_RPMSG_VIRTIO`,
 `CONFIG_OF_OVERLAY`, or `CONFIG_FPGA_BRIDGE` (examined in `/proc/config.gz` on the target). The
 `amp.cfg` fragment in the layer sets `CONFIG_REMOTEPROC=y` now. Add the other
-options when RPMsg and overlays come. `persist.cfg` keeps the requirement
-explicit if the base configuration changes.
+options when RPMsg and overlays come. `zynq_pluto_defconfig` sets the options
+that `qspi-persist` needs: `CONFIG_MTD`, `CONFIG_MTD_SPI_NOR`,
+`CONFIG_SPI_ZYNQ_QSPI`, and `CONFIG_JFFS2_FS`.
 
 ### 8.4 Device tree additions
 
@@ -1191,17 +1188,24 @@ During P1, use the stock ADI device tree without these changes. Apply the
 changes in P2.
 
 Current state: `recipes-kernel/linux/files/zynq-pluto-sdr-revb-amp.dts`
-includes `zynq-pluto-sdr-revb.dts` and adds two items:
+includes `zynq-pluto-sdr-revb.dts` and has these changes:
 
 | Item                            | Value                                                   |
 | ------------------------------- | ------------------------------------------------------- |
 | `reserved-memory/cpu1@1f000000` | `0x1f000000`, 16 MB, `no-map`. CPU1 program memory.     |
 | `remoteproc-cpu1`               | `compatible = "xlnx,zynq_remoteproc"`, `memory-region`. |
+| `partition@qspi-linux`          | 14 MB in place of 30 MB.                                |
+| `partition@qspi-persist`        | `0x1000000`, 16 MB.                                     |
+| `partition@qspi-fsbl-uboot`     | `read-only`. Linux does not write the bootloader.       |
 
 Linux uses `0x00000000`–`0x1effffff` (496 MB). The last 4 KB page of the area
 (`0x1ffff000`) is the `cpu1-hello` status block. Split the area into program,
-vring, and buffer areas when RPMsg comes. The FIT image does not contain this
-device tree yet. Use it with the JTAG boot (section 15.11).
+vring, and buffer areas when RPMsg comes. The FIT image uses this device tree
+for Rev.B.
+
+The stock u-boot puts the initramfs near the top of the Linux memory. On
+Rev.B, it ends at approximately `0x1eb29000`, below the CPU1 area. The stock environment sets
+`maxcpus=1`. The remoteproc driver starts CPU1 with this setting.
 
 To add a device tree to the kernel recipe:
 
@@ -1428,16 +1432,22 @@ personality.
 
 ### 9.6 Target tool: `personality`
 
-| Command                                     | Operation                                                         |
-| ------------------------------------------- | ----------------------------------------------------------------- |
-| `opkg install <file.ipk>`                   | Installs or upgrades a personality. Does not start it.            |
-| `opkg install --force-reinstall <file.ipk>` | Installs the same version again.                                  |
-| `opkg remove personality-<name>`            | Stops the personality if it is active. Removes it.                |
-| `personality start <name>`                  | Stops the active personality. Then starts `<name>`.               |
-| `personality stop`                          | Stops the active personality.                                     |
-| `personality restart`                       | Stops and starts the active personality.                          |
-| `personality status`                        | Shows the active personality, the FPGA state, and the CPU1 state. |
-| `personality list`                          | Shows the installed personalities. `*` identifies the active one. |
+| Command                                     | Operation                                                                                              |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `opkg install <file.ipk>`                   | Installs or upgrades a personality. Does not start it.                                                 |
+| `opkg install --force-reinstall <file.ipk>` | Installs the same version again.                                                                       |
+| `opkg remove personality-<name>`            | Stops the personality if it is active. Removes it.                                                     |
+| `personality start <name>`                  | Stops the active personality. Then starts `<name>`.                                                    |
+| `personality stop`                          | Stops the active personality.                                                                          |
+| `personality restart`                       | Stops and starts the active personality.                                                               |
+| `personality status`                        | Shows the active and the default personality, the FPGA state, and the CPU1 state.                      |
+| `personality list`                          | Shows the installed and the stored personalities. `*` identifies the active one.                       |
+| `personality store <file.ipk>`              | Installs the package and keeps it in flash. Replaces the stored version.                               |
+| `personality unstore <name>`                | Removes the package from flash. Clears the default if it is `<name>`. The personality stays installed. |
+| `personality default <name>`                | Starts `<name>` at each boot. The personality must be in flash.                                        |
+| `personality default none`                  | Clears the default.                                                                                    |
+| `personality default`                       | Shows the default.                                                                                     |
+| `personality format-persist`                | Erases all stored packages and the default. Asks for `yes`.                                            |
 
 The `personality-runtime` recipe in `meta-pluto-platform` supplies the tool
 and `functions.sh`. `packagegroup-pluto-platform` adds it to all images.
@@ -1490,19 +1500,76 @@ PL. If the file exists, `10_adi_unbind.sh` does not bind the drivers.
 The stock u-boot starts the kernel with `rootfstype=ramfs root=/dev/ram0 rw`.
 The root filesystem is in RAM and is writable. `opkg install` writes the
 personality files and the `opkg` database to RAM. A reboot removes all
-installed personalities. This is the current state.
+installed personalities. To keep a personality, store it in flash.
 
-#### 9.8.2 Flash persistence (planned)
+#### 9.8.2 Flash persistence
 
-This section is a design. The platform does not contain it yet.
-
-The platform Linux device tree divides the stock `qspi-linux` partition into
+The Rev.B AMP device tree divides the stock `qspi-linux` partition into
 two partitions (section 3.1):
 
 | Label          | Offset      | Size  | Content                                 |
 | -------------- | ----------- | ----- | --------------------------------------- |
 | `qspi-linux`   | `0x200000`  | 14 MB | FIT firmware image                      |
 | `qspi-persist` | `0x1000000` | 16 MB | JFFS2 filesystem, mounted at `/persist` |
+
+`/persist` contents:
+
+| Path                                | Content                                              |
+| ----------------------------------- | ---------------------------------------------------- |
+| `/persist/personalities/<name>.ipk` | Stored packages                                      |
+| `/persist/default`                  | Name of the default personality                      |
+| `/persist/starting`                 | Exists only while the boot script starts the default |
+
+`qspi-persist` stores packages, not installed files. This decreases flash
+writes. The `opkg` database in RAM always agrees with the installed files.
+
+The file name does not contain the version. A new version replaces the old
+package in one rename. If the power stops during `personality store`, the
+old or the new package is complete. The tool reads the name and the version
+from the package.
+
+`/persist` is read-only. The tool makes it writable only for a write.
+
+An erased partition is an empty JFFS2 filesystem. It needs no format. If the
+partition contains other data and the mount fails, use
+`personality format-persist`.
+
+##### Boot script
+
+`/etc/init.d/personality` runs `personality boot` in the background. It
+starts after the network and ssh. A bad personality cannot block the boot,
+the console, or ssh. The messages go to `/var/log/messages`.
+
+1. Mount `qspi-persist` at `/persist`. If this fails, stop.
+2. Install each package in `/persist/personalities/`.
+3. If there is no default, stop.
+4. If `/persist/starting` exists, do not start the default. Stop.
+5. Make `/persist/starting`. Start the default.
+6. Wait 10 seconds. Then remove `/persist/starting`.
+
+If the default stops Linux, `/persist/starting` stays in flash. The next boot
+does not start the default. `personality status` then shows:
+
+```
+default: <name> (start at boot not complete)
+```
+
+A power-off before the end of step 6 gives the same result. To use the
+default again, run `personality default <name>`.
+
+##### Flash bank and resets
+
+The flash (N25Q256A, 32 MB) uses 3-byte addresses. A bank register in the
+flash selects the lower or the upper 16 MB. `qspi-persist` is in the upper
+16 MB. The kernel selects the lower bank at a normal shutdown, but not at a
+crash. If the upper bank is active at a reset, the BootROM reads the wrong
+data. The board then does not boot until a power cycle.
+
+Thus the tool reads from `qspi-linux` after each use of `/persist`. This read
+selects the lower bank. A different program that reads `/persist` can leave
+the upper bank active. Use only the `personality` tool for `/persist`.
+
+##### Stock u-boot
 
 The stock u-boot does not change. It reads only `fit_size` bytes from
 `0x200000` (`include/configs/zynq_pluto_sdr.h`, ADI u-boot
@@ -1515,40 +1582,30 @@ sf read ${fit_load_address} 0x200000 ${fit_size}
 A DFU firmware write sets `fit_size` to the file size. If the FIT check fails,
 u-boot reads the full 30 MB. This is slower but safe.
 
-`/persist` contents:
-
-| Path                           | Content                         |
-| ------------------------------ | ------------------------------- |
-| `/persist/personalities/*.ipk` | Stored packages                 |
-| `/persist/default`             | Name of the default personality |
-
-`qspi-persist` stores packages, not installed files. This decreases flash
-writes. The `opkg` database in RAM always agrees with the installed files.
-
-Boot script `personality-restore`:
-
-1. Mount `qspi-persist` at `/persist`.
-2. Run `opkg install` for each package in `/persist/personalities/`.
-3. If `/persist/default` has a name, run `personality start <name>`.
-
-Capacity: an XC7Z010 bitstream is approximately 2 MB. Vivado bitstream
-compression and package compression make it smaller. 16 MB holds several
-personalities.
-
-Flash wear: QSPI NOR flash has a limited number of erase cycles per sector.
-Write to `qspi-persist` only to store a package, remove a stored package, or
-set the default personality.
-
-Do these checks on hardware before you use `qspi-persist`:
-
-1. Write a firmware image with DFU. Make sure that the `qspi-persist` content does not change.
-2. Boot a firmware image of almost 14 MB. Make sure that u-boot boots it.
-3. Clear `fit_size` in the u-boot environment. Make sure that the fallback read boots.
-
 The DFU entry `firmware.dfu` permits a 30 MB write. A file larger than 14 MB
 overwrites `qspi-persist`. The `pluto-fit` recipe stops the build at 14 MB.
 As an added safety, change the `firmware.dfu` size in the u-boot variable
 `dfu_sf_info` to `0xE00000`.
+
+##### Capacity and wear
+
+The `pluto-demo` package uses 0.35 MB. An empty partition has 15.5 MB
+available.
+
+QSPI NOR flash has a limited number of erase cycles per sector. The tool
+writes to flash only for `store`, `unstore`, `default <name>`, and
+`format-persist`. A boot with a default writes and removes one empty file.
+
+##### Hardware checks
+
+| Check                                                                  | Result     |
+| ---------------------------------------------------------------------- | ---------- |
+| A DFU write of a 9.3 MB FIT image does not change `qspi-persist`       | Passed     |
+| A stored default starts after a power cycle                            | Passed     |
+| A default that resets the board does not start at the next boot        | Passed     |
+| A power-off during repeated `store` commands leaves a complete package | Passed     |
+| A FIT image of almost 14 MB boots                                      | Not tested |
+| The board boots without `fit_size` in the u-boot environment           | Not tested |
 
 #### 9.8.3 Preinstall at build time (planned)
 
@@ -1593,6 +1650,7 @@ The `personality-runtime` package version is the contract version.
 - Only one personality is active at a time.
 - The FSBL sets the PL clock rates at boot. A bitstream load does not change them. A personality that needs other rates must supply an overlay that sets `assigned-clock-rates`.
 - A Linux RF personality must use an overlay when the base device tree has no ADI PL nodes. Overlay removal unbinds the Linux AD9363 drivers.
+- Only Rev.B has the `qspi-persist` partition.
 - Installed personalities use RAM. The Zephyr carve-out also uses RAM.
 
 ## 10. AD9363 ownership
@@ -1724,12 +1782,27 @@ Make an adapter cable. Check the pinout and VREF before you apply power.
 
 ### 11.4 Observed behavior with the ADALM-UARTJTAG
 
+The adapter has a JTAG BOOT jumper. The jumper connects `MIO5` to GND. `MIO5`
+has two functions: it selects the boot mode at power-on, and it is the QSPI
+data line `IO3`. The Pluto Rev.B schematic shows the connection.
+
+| Jumper    | Boot at power-on | QSPI flash    | Serial console         |
+| --------- | ---------------- | ------------- | ---------------------- |
+| Installed | JTAG             | Not available | Only after a JTAG boot |
+| Removed   | QSPI flash       | Available     | Available              |
+
+For a JTAG boot, install the jumper and connect the power. The schematic then
+tells you to remove the jumper. This makes the flash available again.
+
+The table below gives the observations with the jumper installed.
+
 | Item                               | Observation                                                                                                        |
 | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
 | JTAG chain                         | `arm_dap` (idcode `4ba00477`), `xc7z010` (idcode `13722093`).                                                      |
 | Boot mode (`BOOT_MODE` 0xF800025C) | 0 (JTAG). The BootROM runs no code from QSPI. CPU0 waits for the debugger with the MMU and the caches off.         |
-| QSPI flash                         | u-boot and Linux read JEDEC ID `00 00 00`. QSPI flash access is not available in this configuration.               |
-| Hardware revision                  | u-boot `adi_hwref` gives `config@9` (XADC VP/VN 899). `config@9` uses `fdt@2`, `zynq-pluto-sdr-revb.dtb`.          |
+| QSPI flash                         | u-boot and Linux read JEDEC ID `00 00 00`. The flash is available again after you remove the jumper.               |
+| Flash after a JTAG boot            | Remove the jumper. Then run `echo spi1.0 > /sys/bus/spi/drivers/spi-nor/bind`.                                     |
+| Hardware revision                  | u-boot `adi_hwref` gives `config@9` (XADC VP/VN 899). `config@9` uses `fdt@2`, `zynq-pluto-sdr-revb-amp.dtb`.      |
 | Cable drivers                      | Run `install_drivers` from `<Vivado>/data/xicom/cable_drivers/lin64/install_script/install_drivers/` as root once. |
 
 `adi_hwref` reads the XADC VP/VN channel. The result in units of 1/1000 of
@@ -1760,7 +1833,8 @@ the project HDL default bitstream in P2.
 | Zephyr and Linux change the same `GICD_ICFGRn` register at the same time.                                 | Connect the Zephyr shared interrupts when Zephyr starts. Assign each SPI to one system only.                                           |
 | Zephyr stops after a fatal error, but Linux shows `running`.                                              | Look at the console. Restart CPU1. Add a crash notification with the FIFO doorbell.                                                    |
 | The FIT image exceeds 14 MB and overwrites `qspi-persist`.                                                | `pluto-fit` stops the build at 14 MB. Limit `firmware.dfu` to 14 MB in the u-boot environment.                                         |
-| A DFU firmware write erases `qspi-persist`.                                                               | Do the hardware checks in section 9.8.2 before use.                                                                                    |
+| A DFU firmware write erases `qspi-persist`.                                                               | Tested with a 9.3 MB image: the write does not change `qspi-persist` (section 9.8.2).                                                  |
+| A crash leaves the flash in the upper bank. The board then does not boot until a power cycle.             | The `personality` tool selects the lower bank after each use of `/persist` (section 9.8.2).                                            |
 | A project HDL design uses different PS7 settings.                                                         | The platform contract fixes the PS7 settings (section 9.9).                                                                            |
 | A personality obeys a different contract version.                                                         | The `opkg` dependencies refuse it.                                                                                                     |
 | An incorrect HS3 adapter cable damages the board.                                                         | Check pinout and VREF before power-up.                                                                                                 |
@@ -1775,15 +1849,50 @@ the project HDL default bitstream in P2.
 
 ### 14.1 DFU RAM boot (no QSPI write)
 
-1. On the stock firmware, run `device_reboot ram`.
-2. On the host, run `dfu-util -a firmware.dfu -D pluto.dfu`.
-3. On the host, run `dfu-util -e`.
+Remove the JTAG BOOT jumper from the ADALM-UARTJTAG (section 11.4).
+
+1. On the Pluto, start the RAM DFU mode:
+
+   | Running firmware   | Command                                              |
+   | ------------------ | ---------------------------------------------------- |
+   | Platform Linux     | `echo 7 > /sys/kernel/debug/zynq_rst/code && reboot` |
+   | Stock ADI firmware | `device_reboot ram`                                  |
+
+2. On the host, run `dfu-util -l`. Make sure that the list contains `dummy.dfu`. This entry shows the RAM mode.
+3. On the host, run `dfu-util -a firmware.dfu -D build/deploy/images/pluto/pluto.dfu`.
+4. On the host, run `dfu-util -a firmware.dfu -e`. The Pluto boots the image.
+
+The next reboot starts the firmware in flash.
+
+`dfu-util` needs write access to the USB device. Do this one time on the host:
+
+```
+echo 'SUBSYSTEM=="usb", ATTRS{idVendor}=="0456", MODE="0660", GROUP="plugdev"' | sudo tee /etc/udev/rules.d/53-adi-pluto.rules
+sudo udevadm control --reload-rules
+```
+
+Your user must be in the `plugdev` group.
 
 ### 14.2 QSPI write
 
-1. Put the Pluto in DFU mode.
-2. On the host, run `dfu-util -a firmware.dfu -D pluto.dfu`.
-3. On the host, run `dfu-util -e`.
+This procedure replaces the firmware in `qspi-linux`. It does not change
+`qspi-persist`. Remove the JTAG BOOT jumper from the ADALM-UARTJTAG (section 11.4).
+
+1. On the Pluto, start the flash DFU mode:
+
+   | Running firmware   | Command                                              |
+   | ------------------ | ---------------------------------------------------- |
+   | Platform Linux     | `echo 3 > /sys/kernel/debug/zynq_rst/code && reboot` |
+   | Stock ADI firmware | `device_reboot sf`                                   |
+
+2. On the host, run `dfu-util -l`. Make sure that the list contains `boot.dfu`. This entry shows the flash mode.
+3. On the host, run `dfu-util -a firmware.dfu -D build/deploy/images/pluto/pluto.dfu`. The write takes approximately 50 seconds.
+4. On the host, run `dfu-util -a firmware.dfu -e`. The Pluto boots from flash.
+
+Use only the `firmware.dfu` entry. `boot.dfu` contains the bootloader.
+
+If the firmware does not boot, u-boot starts the flash DFU mode. Then start
+at step 2. You can also hold the Pluto button at power-on to start this mode.
 
 ### 14.3 Serial console
 
@@ -1801,6 +1910,7 @@ Requirements:
 
 - The JTAG-HS3 and the ADALM-UARTJTAG connect the host to the Pluto (section 11).
 - The cable drivers are installed (section 11.4).
+- The JTAG BOOT jumper is on the ADALM-UARTJTAG at power-on (section 11.4).
 - `bitbake core-image-minimal` is complete. It deploys the ADI JTAG bootstrap files (section 7.7).
 
 Procedure:
@@ -1900,8 +2010,8 @@ The two patterns apply the entry to `ssh pluto` and to `ssh root@192.168.2.1`.
 To remove an old key entry, run `ssh-keygen -R 192.168.2.1`.
 
 Then run `ssh pluto` and `scp <file> pluto:/tmp/`. Use this entry only for a
-development board. Keep the host keys in the persistent partition to remove
-it (section 9.8.2).
+development board. The host keys are in RAM. A flash location for the keys can
+remove the need for this entry.
 
 The stock ADI firmware also uses `192.168.2.1`. Do not connect a stock Pluto
 and a platform Pluto to the same host at the same time.
@@ -2198,9 +2308,14 @@ These items do the work:
 
 #### Boot with the AMP device tree
 
+On Rev.B, the FIT image contains the AMP device tree. A boot from flash
+(section 14.2) or a DFU RAM boot (section 14.1) uses it. For a JTAG boot:
+
 1. Run `bitbake core-image-minimal`.
 2. Run `scripts/jtag/pluto-jtag-boot.sh --dtb=build/deploy/images/pluto/zynq-pluto-sdr-revb-amp.dtb`.
-3. On the target, run `dmesg | grep remoteproc`. Make sure that the output contains `remoteproc-cpu1 is available`.
+
+After the boot, run `dmesg | grep remoteproc` on the target. Make sure that the
+output contains `remoteproc-cpu1 is available`.
 
 #### Start and stop the CPU1 program
 

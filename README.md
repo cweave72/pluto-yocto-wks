@@ -50,10 +50,33 @@ Output: `build/deploy/images/pluto/`
 | `pluto.frm` | Mass-storage update (stock ADI firmware) |
 | `pluto.itb` | FIT image                                |
 
+## Firmware in flash
+
+The Pluto boots the FIT image from flash at power-on. To write a new image:
+
+1. If the ADALM-UARTJTAG is connected, remove its JTAG BOOT jumper. The jumper blocks the flash.
+2. On the Pluto, start the flash DFU mode:
+
+   ```
+   echo 3 > /sys/kernel/debug/zynq_rst/code && reboot
+   ```
+
+3. On the host, write the image. Then boot it:
+
+   ```
+   dfu-util -a firmware.dfu -D build/deploy/images/pluto/pluto.dfu
+   dfu-util -a firmware.dfu -e
+   ```
+
+The write does not change the stored personalities. For a boot from RAM
+without a flash write, for the stock firmware, and for the USB access rule, see
+`docs/Yocto_overview.md` sections 14.1 and 14.2.
+
 ## JTAG RAM boot
 
 Boot `core-image-minimal` from RAM with the JTAG-HS3 and the ADALM-UARTJTAG.
-The procedure writes nothing to QSPI flash.
+The procedure writes nothing to QSPI flash. Install the JTAG BOOT jumper on the
+ADALM-UARTJTAG before you connect the power.
 
 ```
 bitbake core-image-minimal
@@ -110,7 +133,10 @@ Zephyr ELF. The repository [pluto-personalities](https://github.com/cweave72/plu
 makes the packages. Its README gives the full procedure. For the platform
 design, see `docs/Yocto_overview.md` section 9.
 
-The root filesystem is in RAM. A reboot removes the installed personalities.
+The root filesystem is in RAM. A reboot removes a personality that only
+`opkg install` installed. `personality store` keeps the package in flash. The
+boot script installs all stored personalities. It starts one only if you set
+a default.
 
 ## Manual commands
 
@@ -130,32 +156,53 @@ different directory. Run the Pluto commands as `root` on the Pluto.
 
 ### Boot and connect (host)
 
-The FIT image does not contain the AMP device tree. CPU1 and the
-personalities that use it need the JTAG RAM boot with `--dtb`.
+CPU1 needs the AMP device tree. On Rev.B, the FIT image contains it. The JTAG
+RAM boot needs `--dtb`.
 
-| Task                                        | Command                                                                                                     |
-| ------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| Boot from RAM with the AMP device tree      | `scripts/jtag/pluto-jtag-boot.sh --dtb=build/deploy/images/pluto/zynq-pluto-sdr-revb-amp.dtb`               |
-| Boot from RAM with the stock device tree    | `scripts/jtag/pluto-jtag-boot.sh`                                                                           |
-| Open the serial console                     | `minicom -D /dev/serial/by-id/usb-Silicon_Labs_CP2104_USB_to_UART_Bridge_Controller_*-if00-port0 -b 115200` |
-| Log in through USB                          | `ssh root@192.168.2.1`                                                                                      |
-| Log in and ignore the changed host key      | `ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@192.168.2.1`                          |
-| Copy a package to the Pluto                 | `scp <file.ipk> root@192.168.2.1:/tmp/`                                                                     |
-| Stop CPU1 when its output fills the console | `ssh root@192.168.2.1 'echo stop > /sys/class/remoteproc/remoteproc0/state'`                                |
+The JTAG BOOT jumper on the ADALM-UARTJTAG selects the boot mode at power-on.
+Install it for a JTAG boot. Remove it for a boot from flash and for the DFU
+commands. The serial console operates in the two modes.
+
+| Task                                                    | Command                                                                                                     |
+| ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| Show the DFU mode (`boot.dfu`: flash, `dummy.dfu`: RAM) | `dfu-util -l`                                                                                               |
+| Write or load the image in DFU mode                     | `dfu-util -a firmware.dfu -D build/deploy/images/pluto/pluto.dfu`                                           |
+| Stop the DFU mode and boot                              | `dfu-util -a firmware.dfu -e`                                                                               |
+| JTAG boot from RAM with the AMP device tree             | `scripts/jtag/pluto-jtag-boot.sh --dtb=build/deploy/images/pluto/zynq-pluto-sdr-revb-amp.dtb`               |
+| JTAG boot from RAM with the stock device tree           | `scripts/jtag/pluto-jtag-boot.sh`                                                                           |
+| Open the serial console                                 | `minicom -D /dev/serial/by-id/usb-Silicon_Labs_CP2104_USB_to_UART_Bridge_Controller_*-if00-port0 -b 115200` |
+| Log in through USB                                      | `ssh root@192.168.2.1`                                                                                      |
+| Log in and ignore the changed host key                  | `ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@192.168.2.1`                          |
+| Copy a package to the Pluto                             | `scp <file.ipk> root@192.168.2.1:/tmp/`                                                                     |
+| Stop CPU1 when its output fills the console             | `ssh root@192.168.2.1 'echo stop > /sys/class/remoteproc/remoteproc0/state'`                                |
+
+### Reboot (Pluto)
+
+| Task                         | Command                                              |
+| ---------------------------- | ---------------------------------------------------- |
+| Reboot from flash            | `reboot`                                             |
+| Reboot to the flash DFU mode | `echo 3 > /sys/kernel/debug/zynq_rst/code && reboot` |
+| Reboot to the RAM DFU mode   | `echo 7 > /sys/kernel/debug/zynq_rst/code && reboot` |
 
 ### Personalities (Pluto)
 
-| Task                                       | Command                                          |
-| ------------------------------------------ | ------------------------------------------------ |
-| Install a personality                      | `opkg install /tmp/<file.ipk>`                   |
-| Install the same version again             | `opkg install --force-reinstall /tmp/<file.ipk>` |
-| Show the installed packages                | `opkg list-installed`                            |
-| Show the installed personalities           | `personality list`                               |
-| Start or restart a personality             | `personality start <name>`                       |
-| Restart the active personality             | `personality restart`                            |
-| Stop the active personality                | `personality stop`                               |
-| Show the personality, FPGA, and CPU1 state | `personality status`                             |
-| Stop and remove a personality              | `opkg remove personality-<name>`                 |
+| Task                                        | Command                                          |
+| ------------------------------------------- | ------------------------------------------------ |
+| Install a personality in RAM only           | `opkg install /tmp/<file.ipk>`                   |
+| Install the same version again              | `opkg install --force-reinstall /tmp/<file.ipk>` |
+| Show the installed packages                 | `opkg list-installed`                            |
+| Show the installed and stored personalities | `personality list`                               |
+| Start or restart a personality              | `personality start <name>`                       |
+| Restart the active personality              | `personality restart`                            |
+| Stop the active personality                 | `personality stop`                               |
+| Show the personality, FPGA, and CPU1 state  | `personality status`                             |
+| Install a personality and keep it in flash  | `personality store /tmp/<file.ipk>`              |
+| Remove a personality from flash             | `personality unstore <name>`                     |
+| Start a stored personality at each boot     | `personality default <name>`                     |
+| Start no personality at boot                | `personality default none`                       |
+| Erase all stored personalities              | `personality format-persist`                     |
+| Show the personality log                    | `grep personality /var/log/messages`             |
+| Stop and remove a personality               | `opkg remove personality-<name>`                 |
 
 ### CPU1, FPGA, and registers (Pluto)
 
