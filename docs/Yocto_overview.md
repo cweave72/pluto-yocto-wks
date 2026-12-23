@@ -61,7 +61,7 @@ This document has three functions:
   - [9.2 Personality contents](#92-personality-contents)
   - [9.3 Manifest: `personality.conf`](#93-manifest-personalityconf)
   - [9.4 Package format](#94-package-format)
-  - [9.5 Host pack script: `pluto-personality-pack`](#95-host-pack-script-pluto-personality-pack)
+  - [9.5 Make a package: `pluto-personalities`](#95-make-a-package-pluto-personalities)
   - [9.6 Target tool: `personality`](#96-target-tool-personality)
   - [9.7 Start and stop sequences](#97-start-and-stop-sequences)
   - [9.8 Storage](#98-storage)
@@ -140,13 +140,13 @@ the stock Pluto bootloader.
 
 ### 1.3 Constraints
 
-| Constraint                                             | Effect                                                                                             |
-| ------------------------------------------------------ | -------------------------------------------------------------------------------------------------- |
-| Projects build Zephyr outside Yocto with `west`.       | Yocto does not build Zephyr. The workspace does not use `meta-zephyr`.                             |
-| Projects supply their own HDL.                         | The workspace does not use the ADI `hdl` repository or `meta-adi`.                                 |
-| The project ports the Xilinx `zynq_remoteproc` driver. | A Yocto recipe builds the driver as an out-of-tree kernel module.                                  |
-| The project uses a Digilent JTAG-HS3.                  | The JTAG procedures use `xsdb` or OpenOCD with the HS3.                                            |
-| Projects deliver personalities as `.ipk` packages.     | Projects do not need Yocto. The platform supplies the pack script and the target tool (section 9). |
+| Constraint                                             | Effect                                                                              |
+| ------------------------------------------------------ | ----------------------------------------------------------------------------------- |
+| Projects build Zephyr outside Yocto with `west`.       | Yocto does not build Zephyr. The workspace does not use `meta-zephyr`.              |
+| Projects supply their own HDL.                         | The workspace does not use the ADI `hdl` repository or `meta-adi`.                  |
+| The project ports the Xilinx `zynq_remoteproc` driver. | A Yocto recipe builds the driver as an out-of-tree kernel module.                   |
+| The project uses a Digilent JTAG-HS3.                  | The JTAG procedures use `xsdb` or OpenOCD with the HS3.                             |
+| Projects deliver personalities as `.ipk` packages.     | Projects do not need Yocto. `pluto-personalities` makes the packages (section 9.5). |
 
 ## 2. Yocto concepts
 
@@ -379,10 +379,7 @@ pluto-yocto-wks/
   scripts/
     dfu-ram-boot.sh         loads pluto.dfu into RAM through DFU
     flash-frm.sh            writes firmware to QSPI through DFU
-    pluto-personality-pack  makes a personality .ipk (projects use it)
     jtag/                   xsdb TCL and OpenOCD configuration for the HS3
-  examples/
-    personality-pluto-demo/ example personality package
   build/                    generated, not in git
 ```
 
@@ -1288,15 +1285,15 @@ between Linux and Zephyr, for the Zephyr network stack.
 The platform supplies the personality infrastructure. The platform does not
 know the function of a personality.
 
-| Item              | Platform (this workspace)                                      | Project                                      |
-| ----------------- | -------------------------------------------------------------- | -------------------------------------------- |
-| Bitstream         | Supplies the script functions. Supplies the default bitstream. | Makes it in the project HDL flow.            |
-| Zephyr ELF        | Supplies the script functions.                                 | Makes it with the `west` build.              |
-| Linux overlay     | Supplies the script functions.                                 | Makes it, if Linux uses a PL peripheral.     |
-| Manifest          | Reads it.                                                      | Writes it.                                   |
-| Scripts           | Runs them in name order (`personality`).                       | Writes them.                                 |
-| Package (`.ipk`)  | Supplies the pack script and `opkg`.                           | Runs the pack script. Publishes the package. |
-| Platform contract | Defines it. Publishes a version.                               | Obeys it.                                    |
+| Item              | Platform (this workspace)                                      | Project                                  |
+| ----------------- | -------------------------------------------------------------- | ---------------------------------------- |
+| Bitstream         | Supplies the script functions. Supplies the default bitstream. | Makes it in the project HDL flow.        |
+| Zephyr ELF        | Supplies the script functions.                                 | Makes it with the `west` build.          |
+| Linux overlay     | Supplies the script functions.                                 | Makes it, if Linux uses a PL peripheral. |
+| Manifest          | Reads it.                                                      | Writes it.                               |
+| Scripts           | Runs them in name order (`personality`).                       | Writes them.                             |
+| Package (`.ipk`)  | Supplies `opkg`.                                               | Makes it in `pluto-personalities`.       |
+| Platform contract | Defines it. Publishes a version.                               | Obeys it.                                |
 
 A project does not need a Yocto layer. A project needs a Yocto layer only to
 add Linux software, for example Linux applications or Linux drivers.
@@ -1310,7 +1307,7 @@ start sequence and the stop sequence.
 | -------------------------------------------- | -------- | ---------------------------------------------------------------- |
 | `/opt/personalities/<name>/personality.conf` | Yes      | Name, version, contract version, description (section 9.3).      |
 | `/opt/personalities/<name>/NN_<word>.sh`     | Yes      | Ordered scripts. A personality has one script or more.           |
-| `/lib/firmware/<name>/fpga.bin`              | No       | Bitstream. `bit2bin.py` converts the `.bit` file.                |
+| `/lib/firmware/<name>/fpga.bin`              | No       | Bitstream in `.bit.bin` format (Vivado `bootgen`).               |
 | `/lib/firmware/<name>/zephyr.elf`            | No       | CPU1 program. It contains the compiled Zephyr device tree.       |
 | `/lib/firmware/<name>/<overlay>.dtbo`        | No       | Linux device tree overlay. The kernel needs `CONFIG_OF_OVERLAY`. |
 
@@ -1378,9 +1375,9 @@ DESCRIPTION="pluto_demo PL design with pluto_hello_fpga on CPU1"
 | `CONTRACT`    | Contract version that the personality obeys, `MAJOR.MINOR` (section 9.9). |
 | `DESCRIPTION` | One line.                                                                 |
 
-All fields are necessary. The pack script uses them for the package. The
-target tool reads them only for `list` and `status`. The tools do not
-execute the file.
+`make ipk` generates this file from the project parameters (section 9.5).
+The target tool reads it only for `list` and `status`. It does not execute
+the file.
 
 ### 9.4 Package format
 
@@ -1409,50 +1406,38 @@ Depends: personality-runtime (>= <MAJOR.MINOR>), personality-runtime (<< <MAJOR+
 | `Depends`           | `opkg` refuses the package if the platform contract version is out of range. |
 
 `prerm` script: if the personality is active, it runs `personality stop`.
-Thus `opkg remove` stops the personality before it removes the files.
+Thus `opkg` stops the personality before it removes or replaces the files.
 
-### 9.5 Host pack script: `pluto-personality-pack`
+Do not put the `./` entry into the archives. `opkg` reads it as a file with
+an empty name and shows errors at an upgrade.
 
-The script needs only `ar`, `tar`, and `gzip` on the host. It does not need
-Yocto.
+### 9.5 Make a package: `pluto-personalities`
 
-```
-scripts/pluto-personality-pack <input-dir> <output-dir>
-```
-
-Input directory:
+The repository [pluto-personalities](https://github.com/cweave72/pluto-personalities)
+contains the personalities and the packer. It does not need Yocto. Each
+personality is one directory with a parameter file and the `init/` scripts.
 
 ```
-personality.conf
-scripts/NN_<word>.sh
-firmware/              all files go to /lib/firmware/<name>/
+cd pluto-personalities/<name>
+make ipk
 ```
 
-The script stops if a manifest field is incorrect, a script name is
-incorrect, or a script has a syntax error.
-
-Project procedure:
-
-1. Build the bitstream in the project HDL flow.
-2. Convert the bitstream: `python3 bit2bin.py <file>.bit fpga.bin` (`meta-pluto-platform/recipes-bsp/pluto-bitstream/files`).
-3. Build `zephyr.elf` with `west build`.
-4. Put the files in the input directory.
-5. Run `pluto-personality-pack`.
-
-`examples/personality-pluto-demo` is a complete example. Its `Makefile` does
-steps 2, 4, and 5.
+The repository README gives the full procedure: the source repositories,
+the parameters, the package installation, and the steps for a new
+personality.
 
 ### 9.6 Target tool: `personality`
 
-| Command                          | Operation                                                         |
-| -------------------------------- | ----------------------------------------------------------------- |
-| `opkg install <file.ipk>`        | Installs a personality. Does not start it.                        |
-| `opkg remove personality-<name>` | Stops the personality if it is active. Removes it.                |
-| `personality start <name>`       | Stops the active personality. Then starts `<name>`.               |
-| `personality stop`               | Stops the active personality.                                     |
-| `personality restart`            | Stops and starts the active personality.                          |
-| `personality status`             | Shows the active personality, the FPGA state, and the CPU1 state. |
-| `personality list`               | Shows the installed personalities. `*` identifies the active one. |
+| Command                                     | Operation                                                         |
+| ------------------------------------------- | ----------------------------------------------------------------- |
+| `opkg install <file.ipk>`                   | Installs or upgrades a personality. Does not start it.            |
+| `opkg install --force-reinstall <file.ipk>` | Installs the same version again.                                  |
+| `opkg remove personality-<name>`            | Stops the personality if it is active. Removes it.                |
+| `personality start <name>`                  | Stops the active personality. Then starts `<name>`.               |
+| `personality stop`                          | Stops the active personality.                                     |
+| `personality restart`                       | Stops and starts the active personality.                          |
+| `personality status`                        | Shows the active personality, the FPGA state, and the CPU1 state. |
+| `personality list`                          | Shows the installed personalities. `*` identifies the active one. |
 
 The `personality-runtime` recipe in `meta-pluto-platform` supplies the tool
 and `functions.sh`. `packagegroup-pluto-platform` adds it to all images.
@@ -1482,11 +1467,13 @@ The tool returns 1 if a script failed.
 
 #### 9.7.3 Example: `pluto-demo`
 
-| Script             | `start`                                 | `stop`                                   |
-| ------------------ | --------------------------------------- | ---------------------------------------- |
-| `10_adi_unbind.sh` | Unbinds the 6 ADI PL devices.           | Binds them again.                        |
-| `20_load_fpga.sh`  | Stops CPU1. Loads `fpga.bin`.           | Stops CPU1. Loads the default bitstream. |
-| `30_start_cpu1.sh` | Starts `zephyr.elf` on CPU1.            | Stops CPU1.                              |
+The scripts are in `pluto-demo/init/` in `pluto-personalities`.
+
+| Script             | `start`                       | `stop`                                   |
+| ------------------ | ----------------------------- | ---------------------------------------- |
+| `10_adi_unbind.sh` | Unbinds the 6 ADI PL devices. | Binds them again.                        |
+| `20_load_fpga.sh`  | Stops CPU1. Loads `fpga.bin`. | Stops CPU1. Loads the default bitstream. |
+| `30_start_cpu1.sh` | Starts `zephyr.elf` on CPU1.  | Stops CPU1.                              |
 
 The base device tree still has the ADI PL nodes (section 8.4). Thus this
 personality must unbind the ADI drivers before it loads its bitstream.
@@ -1751,13 +1738,13 @@ identifies Rev.A before the XADC read.
 
 ## 12. Phases
 
-| Phase                    | Work                                                                                                                                 | Exit criterion                                                                                                                                              |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| P0 Workspace             | Submodules, `init_build.sh`, `.gitignore`, `meta-pluto-platform` skeleton, templates                                                 | `bitbake-layers show-layers` lists all layers. `bitbake -p` parses without errors.                                                                          |
-| P1 Linux                 | Machine, distro, kernel, device tree, initramfs, FIT                                                                                 | DFU RAM boot gives a login prompt on `ttyPS0`. QSPI boot from `pluto.frm` gives a login prompt.                                                             |
-| P2 Personalities         | Platform default bitstream, `personality` tool and boot script, `pluto-personality-pack`, `qspi-persist`, platform contract document | A package made outside Yocto installs, starts, and stops. A stored package starts after a power cycle. A DFU firmware write does not change `qspi-persist`. |
-| P3 AMP                   | `zynq-remoteproc` module, Zephyr `pluto_cpu1` board, RPMsg                                                                           | Zephyr starts on CPU1. Stop and restart operate correctly. RPMsg sends messages in both directions.                                                         |
-| P4 Boot chain (optional) | FSBL or u-boot SPL from project HDL `ps7_init`, `boot.bin`, `meta-arm`, `meta-xilinx-core`                                           | JTAG recovery operates. QSPI boot operates with the new `boot.bin`.                                                                                         |
+| Phase                    | Work                                                                                                                                       | Exit criterion                                                                                                                                              |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| P0 Workspace             | Submodules, `init_build.sh`, `.gitignore`, `meta-pluto-platform` skeleton, templates                                                       | `bitbake-layers show-layers` lists all layers. `bitbake -p` parses without errors.                                                                          |
+| P1 Linux                 | Machine, distro, kernel, device tree, initramfs, FIT                                                                                       | DFU RAM boot gives a login prompt on `ttyPS0`. QSPI boot from `pluto.frm` gives a login prompt.                                                             |
+| P2 Personalities         | Platform default bitstream, `personality` tool and boot script, `pluto-personalities` packages, `qspi-persist`, platform contract document | A package made outside Yocto installs, starts, and stops. A stored package starts after a power cycle. A DFU firmware write does not change `qspi-persist`. |
+| P3 AMP                   | `zynq-remoteproc` module, Zephyr `pluto_cpu1` board, RPMsg                                                                                 | Zephyr starts on CPU1. Stop and restart operate correctly. RPMsg sends messages in both directions.                                                         |
+| P4 Boot chain (optional) | FSBL or u-boot SPL from project HDL `ps7_init`, `boot.bin`, `meta-arm`, `meta-xilinx-core`                                                 | JTAG recovery operates. QSPI boot operates with the new `boot.bin`.                                                                                         |
 
 During P1, use any bitstream that agrees with the device tree. Replace it with
 the project HDL default bitstream in P2.

@@ -106,8 +106,9 @@ for an `~/.ssh/config` entry that stops the warning.
 ## Personalities
 
 A personality is an `.ipk` package with ordered scripts, a bitstream, and a
-Zephyr ELF. `examples/personality-pluto-demo` is an example. See
-`docs/Yocto_overview.md` section 9.
+Zephyr ELF. The repository [pluto-personalities](https://github.com/cweave72/pluto-personalities)
+makes the packages. Its README gives the full procedure. For the platform
+design, see `docs/Yocto_overview.md` section 9.
 
 The root filesystem is in RAM. A reboot removes the installed personalities.
 
@@ -118,15 +119,14 @@ different directory. Run the Pluto commands as `root` on the Pluto.
 
 ### Build (host)
 
-| Task                                         | Command                                                                                           |
-| -------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| Start the build environment (each new shell) | `. init_build.sh`                                                                                 |
-| Build the initramfs                          | `bitbake core-image-minimal`                                                                      |
-| Build the FIT image                          | `bitbake pluto-fit`                                                                               |
-| Build a Zephyr application (its directory)   | `make BOARD=pluto_cpu1 PRISTINE=y build`                                                          |
-| Convert a bitstream to `.bit.bin`            | `python3 meta-pluto-platform/recipes-bsp/pluto-bitstream/files/bit2bin.py <in.bit> <out.bit.bin>` |
-| Make the example personality                 | `make -C examples/personality-pluto-demo`                                                         |
-| Make a personality package                   | `scripts/pluto-personality-pack <input-dir> <output-dir>`                                         |
+| Task                                                      | Command                                                                                           |
+| --------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| Start the build environment (each new shell)              | `. init_build.sh`                                                                                 |
+| Build the initramfs                                       | `bitbake core-image-minimal`                                                                      |
+| Build the FIT image                                       | `bitbake pluto-fit`                                                                               |
+| Build a Zephyr application (its directory)                | `make BOARD=pluto_cpu1 PRISTINE=y build`                                                          |
+| Convert a bitstream to `.bit.bin`                         | `python3 meta-pluto-platform/recipes-bsp/pluto-bitstream/files/bit2bin.py <in.bit> <out.bit.bin>` |
+| Make a personality package (`pluto-personalities/<name>`) | `make ipk`                                                                                        |
 
 ### Boot and connect (host)
 
@@ -145,16 +145,17 @@ personalities that use it need the JTAG RAM boot with `--dtb`.
 
 ### Personalities (Pluto)
 
-| Task                                       | Command                          |
-| ------------------------------------------ | -------------------------------- |
-| Install a personality                      | `opkg install /tmp/<file.ipk>`   |
-| Show the installed packages                | `opkg list-installed`            |
-| Show the installed personalities           | `personality list`               |
-| Start or restart a personality             | `personality start <name>`       |
-| Restart the active personality             | `personality restart`            |
-| Stop the active personality                | `personality stop`               |
-| Show the personality, FPGA, and CPU1 state | `personality status`             |
-| Stop and remove a personality              | `opkg remove personality-<name>` |
+| Task                                       | Command                                          |
+| ------------------------------------------ | ------------------------------------------------ |
+| Install a personality                      | `opkg install /tmp/<file.ipk>`                   |
+| Install the same version again             | `opkg install --force-reinstall /tmp/<file.ipk>` |
+| Show the installed packages                | `opkg list-installed`                            |
+| Show the installed personalities           | `personality list`                               |
+| Start or restart a personality             | `personality start <name>`                       |
+| Restart the active personality             | `personality restart`                            |
+| Stop the active personality                | `personality stop`                               |
+| Show the personality, FPGA, and CPU1 state | `personality status`                             |
+| Stop and remove a personality              | `opkg remove personality-<name>`                 |
 
 ### CPU1, FPGA, and registers (Pluto)
 
@@ -175,5 +176,5 @@ tests without a personality. File names are relative to `/lib/firmware`.
 | Attach a device to its driver   | `echo <device> > /sys/bus/<bus>/drivers/<driver>/bind`         |
 
 Before you load a bitstream without the ADI cores, unbind the ADI PL
-drivers. `examples/personality-pluto-demo/scripts/10_adi_unbind.sh` gives the
-devices.
+drivers. `pluto-demo/init/10_adi_unbind.sh` in `pluto-personalities` gives
+the devices.
