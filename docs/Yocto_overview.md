@@ -1354,7 +1354,7 @@ The link stays down if the two systems have different ABI versions.
 #### Network
 
 ```
-client -- usb0 192.168.2.1:15201 -- iptables DNAT -- amp0 192.168.3.1 ==== Zephyr 192.168.3.2:5201
+client -- usb0 192.168.2.1:13001 -- iptables DNAT -- amp0 192.168.3.1 ==== Zephyr 192.168.3.2:3001
 ```
 
 `amp0` is a routed interface with its own subnet. The platform sets its address
@@ -1574,11 +1574,15 @@ The tool returns 1 if a script failed.
 
 The scripts are in `pluto-demo/init/` in `pluto-personalities`.
 
-| Script             | `start`                       | `stop`                                   |
-| ------------------ | ----------------------------- | ---------------------------------------- |
-| `10_adi_unbind.sh` | Unbinds the 6 ADI PL devices. | Binds them again.                        |
-| `20_load_fpga.sh`  | Stops CPU1. Loads `fpga.bin`. | Stops CPU1. Loads the default bitstream. |
-| `30_start_cpu1.sh` | Starts `zephyr.elf` on CPU1.  | Stops CPU1.                              |
+| Script             | `start`                                    | `stop`                                   |
+| ------------------ | ------------------------------------------ | ---------------------------------------- |
+| `10_adi_unbind.sh` | Unbinds the 6 ADI PL devices.              | Binds them again.                        |
+| `20_load_fpga.sh`  | Stops CPU1. Loads `fpga.bin`.              | Stops CPU1. Loads the default bitstream. |
+| `30_start_cpu1.sh` | Starts `zephyr.elf` on CPU1.               | Stops CPU1.                              |
+| `40_iptables.sh`   | Forwards port 13001 to `192.168.3.2:3001`. | Removes the port forwards.               |
+
+`pluto_hello_fpga` has no network. The port forward is for Zephyr applications
+with an RPC server, for example `pluto_ad9361`.
 
 The base device tree still has the ADI PL nodes (section 8.4). Thus this
 personality must unbind the ADI drivers before it loads its bitstream.
@@ -1596,7 +1600,7 @@ has no bitstream.
 | Script             | `start`                                    | `stop`                     |
 | ------------------ | ------------------------------------------ | -------------------------- |
 | `30_start_cpu1.sh` | Starts `zephyr.elf` on CPU1.               | Stops CPU1.                |
-| `40_iptables.sh`   | Forwards port 15201 to `192.168.3.2:5201`. | Removes the port forwards. |
+| `40_iptables.sh`   | Forwards port 13001 to `192.168.3.2:3001`. | Removes the port forwards. |
 
 ### 9.8 Storage
 
@@ -2140,14 +2144,14 @@ the personality `pluto-net`, which has an RPC server.
 From the host PC:
 
 1. On the Pluto, run `personality start pluto-net`.
-2. On the host, run `rtosutils-cli --ip 192.168.2.1 --port 15201 get-tasks`.
+2. On the host, run `rtosutils-cli --ip 192.168.2.1 get-tasks`.
 
 From a different PC on the LAN, use an SSH tunnel through the host PC. The
 Pluto is only on the USB link, so the LAN cannot reach it. The tunnel does not
 change the firewall of the host.
 
-1. On the host PC, run `ssh -N -g -L 15201:192.168.3.2:5201 root@192.168.2.1`.
-2. On the LAN PC, connect to port 15201 of the host PC.
+1. On the host PC, run `ssh -N -g -L 13001:192.168.3.2:3001 root@192.168.2.1`.
+2. On the LAN PC, connect to port 13001 of the host PC.
 
 `-g` opens the port for all PCs on the LAN. The RPC server has no
 authentication. Without `-g`, only the host PC can use the tunnel. The tunnel

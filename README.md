@@ -136,10 +136,10 @@ Linux and Zephyr on CPU1 have a network link through shared memory.
 | Zephyr | `192.168.3.2` (application) |
 
 A personality forwards ports of the Pluto to Zephyr. The personality
-`pluto-net` forwards port 15201 to the RPC server of Zephyr:
+`pluto-net` forwards port 13001 to the RPC server of Zephyr:
 
 ```
-rtosutils-cli --ip 192.168.2.1 --port 15201 get-tasks
+rtosutils-cli --ip 192.168.2.1 get-tasks
 ```
 
 For access from a different PC on the LAN, see `docs/Yocto_overview.md`
